@@ -126,7 +126,7 @@ Grouped by severity. Locations reference the current `app/page.tsx` unless noted
 - **Dark-mode bug:** `globals.css` defined dark background vars, but `body` forced black text and cards were `bg-white` — broken in dark mode. **Resolved twice:** Phase 0 took the cheap option and deleted the dark vars; **Phase 2.6 (2026-09-11) built a real dark theme** off design tokens, following the OS.
 - **Accessibility:** emoji-as-icons, low-contrast text, missing `aria-label`s, unlabeled number input — **largely addressed 2026-07-06** (aria labels/roles, dialog semantics, disclosure menu, WCAG-AA contrast); **emoji-as-icons cleared 2026-09-11** (replaced by an inline SVG set), and the skill `<select>` became a labelled radio group. _Remaining before launch:_ full modal focus-trapping / return-focus.
 - **No landing / pricing pages** — **both now exist.** Phase 2.6 gave the landing route a real hero and value proposition; Phase 3a (2026-09-12) added `/pricing`, which reads its own numbers out of `plan_limits()` so it can't advertise a ceiling the server would refuse, and says plainly that Pro isn't purchasable yet. _Remaining:_ screenshots, FAQ, OG tags and a marketing surface beyond those two pages (Phase 4).
-- **No analytics, error monitoring, or PWA/offline** — all matter for a professional launch, especially offline resilience (courtside wifi is unreliable). **Error monitoring has moved up to Phase 3c**, ahead of the first sale: a webhook that 500s is a customer who paid and got nothing. _(Automated **tests + CI** exist — a vitest suite of pure-logic, local-Supabase RPC/RLS and Edge Function HTTP tests, 287 as of 2026-11-24. **Correction:** the GitHub Actions workflow added on 2026-07-06 never passed once until 2026-11-24 — it handed the tests a quoted `API_URL` — so every earlier count here was measured locally only.)_
+- **No analytics, error monitoring, or PWA/offline** — all matter for a professional launch, especially offline resilience (courtside wifi is unreliable). **Error monitoring has moved up to Phase 3c**, ahead of the first sale: a webhook that 500s is a customer who paid and got nothing. _(Automated **tests + CI** exist — a vitest suite of pure-logic, local-Supabase RPC/RLS and Edge Function HTTP tests, 290 as of 2026-11-30. **Correction:** the GitHub Actions workflow added on 2026-07-06 never passed once until 2026-11-24 — it handed the tests a quoted `API_URL` — so every earlier count here was measured locally only.)_
 
 **Verification run:** `tsc --noEmit` passes clean; `eslint` reports only the one `useEffect`
 warning (M3); no security-rules file found; no `process.env` usage; `framer-motion` confirmed unused.
@@ -773,9 +773,9 @@ courtside tablet, which could never have read `entitlements`.
   had been paused or removed: its hostname returned NXDOMAIN, so `db push` couldn't connect. The
   live app can't reach its database either until it's back. The owner is restoring it.
 
-**TDD'd.** **287 tests pass**, up from 158. The new ones:
+**TDD'd.** **290 tests pass**, up from 158. The new ones:
 
-- 23 DB tests: `apply_paddle_event` and `purchases` RLS;
+- 26 DB tests: `apply_paddle_event` and `purchases` RLS;
 - 18 for signatures and event parsing;
 - 43 for the function handlers;
 - 11 over real HTTP against the local gateway and edge runtime;
@@ -900,16 +900,20 @@ Track choices here so the "why" isn't lost.
   delivery, buying twice and partial refunds then need no special cases. A plan set by hand is
   overwritten by the next event for that account. _(2026-11-24)_
 - [x] **Refund policy:**
-  - An approved full refund, or a chargeback, turns Pro off.
+  - An approved full refund, a chargeback, or a chargeback warning turns Pro off.
   - A partial refund doesn't.
   - A chargeback the seller wins (`chargeback_reverse`) turns Pro back on.
   - A refund still pending approval changes nothing.
 
-  Enforced in one condition inside `apply_paddle_event`. _(2026-11-24)_
-- [ ] **Should a `chargeback_warning` turn Pro off?** Open. Paddle raises one on an early fraud
-  warning and **refunds the buyer automatically**. The approved policy doesn't mention it, so it is
-  built as *ignored*, and such a buyer keeps Pro. Treating it like a chargeback is a one-line change.
-  _(raised 2026-11-24)_
+  The chargeback warning was added on 2026-11-30. Paddle raises one on an early fraud warning and
+  has already refunded the buyer by then, and it's often fraud. So it's recorded as the refund it
+  is, and a later `chargeback_reverse` doesn't restore it: a reversal only returns what a
+  chargeback held. A warning's own reversal is still ignored. All of this is enforced in one
+  condition inside `apply_paddle_event`. _(2026-11-24, revised 2026-11-30)_
+- [x] **A `chargeback_warning` turns Pro off — decided.** Paddle raises one on an early fraud
+  warning and refunds the buyer automatically. It was first built as *ignored*, which let such a
+  buyer keep Pro; the owner ruled it ends Pro like any full refund (see the refund policy above).
+  _(raised 2026-11-24, decided 2026-11-30)_
 - [x] **Nothing is taken back from rooms after a refund.** The account goes back to free, but rooms
   above the free caps keep their courts until someone changes them. This is the same grandfathering
   3a applies everywhere. Accepted cost: a small refund-abuse window, chosen over cutting a club's
@@ -1042,6 +1046,12 @@ Track choices here so the "why" isn't lost.
 
 ## Changelog
 
+- **2026-11-30** — **A chargeback warning now turns Pro off** (owner's decision). Paddle raises one on
+  an early fraud warning and has already refunded the buyer, so `apply_paddle_event` records it as a
+  refund. A later `chargeback_reverse` therefore doesn't restore it, while a real chargeback's
+  reversal still does. A partial warning is ignored like a partial refund. The 3c migration was
+  changed in place, since it hasn't reached production. TDD'd: two tests written and watched fail,
+  plus one guard that a partial warning stays ignored. **290 tests pass**.
 - **2026-11-24** — **Phase 3c: Pro is on sale, through Paddle** (built; the sandbox run waits on the
   owner's keys). What shipped:
   - a server-created checkout;
@@ -1079,8 +1089,8 @@ Track choices here so the "why" isn't lost.
   - The first production deploy after the CI fix **failed** because the production Supabase project
     had been paused or removed (NXDOMAIN). The owner is restoring it.
 
-  **TDD'd:** 287 tests, up from 158, including 11 over real HTTP against the local edge runtime, and
-  all of them run in CI. `tsc` / `eslint` / `next build` / `deno check` are clean, and the
+  **TDD'd:** 287 tests (290 after the 2026-11-30 change), up from 158, including 11 over real
+  HTTP against the local edge runtime, and all of them run in CI. `tsc` / `eslint` / `next build` / `deno check` are clean, and the
   migration was applied twice.
 
   **Not verified:** the real Paddle round trip, and the browser side of `/pricing` (there is no DOM

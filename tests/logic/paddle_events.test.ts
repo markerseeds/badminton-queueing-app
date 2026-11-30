@@ -63,6 +63,10 @@ describe("parsePaddleEvent", () => {
       parsePaddleEvent(loadFixture("adjustment.created.chargeback"), TEST_PRICE_ID)?.adjustment,
     ).toEqual({ action: "chargeback", type: "full", status: "approved" });
     expect(
+      parsePaddleEvent(loadFixture("adjustment.created.chargeback-warning"), TEST_PRICE_ID)
+        ?.adjustment,
+    ).toEqual({ action: "chargeback_warning", type: "full", status: "approved" });
+    expect(
       parsePaddleEvent(loadFixture("adjustment.created.chargeback-reverse"), TEST_PRICE_ID)
         ?.adjustment,
     ).toEqual({ action: "chargeback_reverse", type: "full", status: "approved" });

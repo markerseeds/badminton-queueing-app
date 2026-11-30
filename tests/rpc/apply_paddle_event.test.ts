@@ -302,6 +302,57 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
     expect(purchase!.revoked_at).toBeNull();
   });
 
+  // Decided 2026-11-30. Paddle raises a chargeback warning on an early fraud
+  // alert and refunds the buyer itself, to head the chargeback off — so the
+  // warning ends Pro exactly as an approved full refund does, and is recorded
+  // as the refund it is.
+  it("turns Pro off for a chargeback warning, recording it as a refund", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
+
+    const result = await apply(adjustmentEvent("chargeback-warning", { txn, occurredAt: at(-20) }));
+
+    expect(result).toMatchObject({ outcome: "applied", plan: "free", plan_changed: true });
+    expect(await accountPlan(svc, userId)).toBe("free");
+    const purchase = await getPurchase(svc, txn);
+    expect(purchase!.status).toBe("refunded");
+    expect(purchase!.revoked_at).not.toBeNull();
+  });
+
+  // A reversal returns what a chargeback HELD. A warning held nothing — the
+  // buyer already has the money back — so a reversal arriving after one must
+  // not hand Pro back. (A real chargeback still restores; see above.)
+  it("doesn't restore Pro when a chargeback reversal follows a warning", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
+    await apply(adjustmentEvent("chargeback-warning", { txn, occurredAt: at(-20) }));
+
+    await apply(adjustmentEvent("chargeback-reverse", { txn, occurredAt: at(-10) }));
+
+    expect(await accountPlan(svc, userId)).toBe("free");
+    expect((await getPurchase(svc, txn))!.status).toBe("refunded");
+  });
+
+  // Not a red test: it passes before the change too, and is here so the change
+  // can't overreach. "The same as an approved full refund" includes the
+  // partial rule — part of the money back leaves Pro in place.
+  it("ignores a partial chargeback warning, like a partial refund", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
+    const partial = adjustmentEvent("chargeback-warning", { txn, occurredAt: at(-20) });
+    const data = partial.data as { type: string; items: { type: string }[] };
+    data.type = "partial";
+    data.items[0].type = "partial";
+
+    const result = await apply(partial);
+
+    expect(result.outcome).toBe("ignored");
+    expect(await accountPlan(svc, userId)).toBe("pro");
+  });
+
   it("keeps Pro while any purchase is still completed", async () => {
     const userId = await buyer();
     const first = transaction();

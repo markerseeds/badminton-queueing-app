@@ -77,6 +77,7 @@ export type AdjustmentKind =
   | "refund-approved"
   | "refund-partial"
   | "chargeback"
+  | "chargeback-warning"
   | "chargeback-reverse";
 
 const adjustmentFixture: Record<AdjustmentKind, string> = {
@@ -84,6 +85,9 @@ const adjustmentFixture: Record<AdjustmentKind, string> = {
   "refund-approved": "adjustment.updated.refund-approved",
   "refund-partial": "adjustment.updated.refund-partial-approved",
   chargeback: "adjustment.created.chargeback",
+  // Raised by Paddle on an early fraud warning, already approved — and Paddle
+  // refunds the buyer when it raises one, to head the chargeback off.
+  "chargeback-warning": "adjustment.created.chargeback-warning",
   "chargeback-reverse": "adjustment.created.chargeback-reverse",
 };
 

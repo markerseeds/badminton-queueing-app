@@ -278,8 +278,11 @@ Rules a change must keep:
   pending-row arm keeps a checkout opened just before a price change from being ignored after the
   customer paid.
 - **The refund policy is one condition**: only an *approved, full* refund / chargeback /
-  chargeback_reverse changes anything. Pending, rejected and partial adjustments, credits and
-  chargeback warnings are `ignored`. Nothing is taken from rooms — grandfathering, as in 3a.
+  chargeback_warning / chargeback_reverse changes anything. A chargeback warning is recorded as
+  `refunded` — Paddle refunds the buyer when it raises one — which is also why a later
+  `chargeback_reverse` doesn't restore it (a reversal only returns what a chargeback held).
+  Pending, rejected and partial adjustments, credits and a warning's reversal are `ignored`.
+  Nothing is taken from rooms — grandfathering, as in 3a.
 - **Open rooms learn by being touched.** When the plan moves, the same transaction bumps
   `updated_at` on the owner's rooms; `sessions` is already published, so every open device reloads
   its limits — the courtside tablet included, which isn't the owner and could never read

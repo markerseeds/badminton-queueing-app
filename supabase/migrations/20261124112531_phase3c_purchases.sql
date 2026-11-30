@@ -129,7 +129,7 @@ grant select, insert, update, delete on public.webhook_events to service_role;
 --   duplicate — this event id was already processed; nothing changed but the
 --               attempt counter;
 --   ignored   — not something this app acts on (another price, a pending or
---               partial refund, a credit, a chargeback warning, …);
+--               partial refund, a credit, a chargeback warning's reversal, …);
 --   stale     — older than the last event applied to its purchase;
 --   failed    — raised; payload and error kept, effects undone, event left
 --               unprocessed so a retry can succeed. The webhook answers 500.
@@ -312,12 +312,14 @@ begin
         end);
 
       -- The refund policy, in one condition: only an APPROVED, FULL refund,
-      -- chargeback or chargeback reversal changes anything. A refund pending
-      -- approval, a rejected one, a partial one, a credit and a chargeback
-      -- warning are all ignored — decided 2026-11-24, see ROADMAP §7.
+      -- chargeback, chargeback warning or chargeback reversal changes anything.
+      -- A refund pending approval, a rejected one, a partial one, a credit and
+      -- a warning's reversal are all ignored — decided 2026-11-24, with
+      -- chargeback warnings brought in on 2026-11-30; see ROADMAP §7.
       if v_adj_status is distinct from 'approved'
          or v_adj_type is distinct from 'full'
-         or coalesce(v_action, '') not in ('refund', 'chargeback', 'chargeback_reverse') then
+         or coalesce(v_action, '') not in
+              ('refund', 'chargeback', 'chargeback_warning', 'chargeback_reverse') then
         v_outcome := 'ignored';
       else
         if v_txn is null then
@@ -348,6 +350,12 @@ begin
         else
           v_status := case v_action
             when 'refund'     then 'refunded'
+            -- Paddle raises a warning on an early fraud alert and refunds the
+            -- buyer itself to head the chargeback off, so it is recorded as the
+            -- refund it is. That is also what keeps a chargeback_reverse from
+            -- restoring it below: a reversal returns what a chargeback held,
+            -- and a warning held nothing — the buyer already has the money.
+            when 'chargeback_warning' then 'refunded'
             when 'chargeback' then 'chargeback'
             -- A won dispute restores only what the dispute took.
             else case when v_purchase.status = 'chargeback'
