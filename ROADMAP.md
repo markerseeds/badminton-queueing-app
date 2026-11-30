@@ -910,6 +910,13 @@ Track choices here so the "why" isn't lost.
   is, and a later `chargeback_reverse` doesn't restore it: a reversal only returns what a
   chargeback held. A warning's own reversal is still ignored. All of this is enforced in one
   condition inside `apply_paddle_event`. _(2026-11-24, revised 2026-11-30)_
+
+  **"Full" means the money, not Paddle's label** _(2026-11-30, from the sandbox run)_. A
+  whole-purchase refund made from Paddle's dashboard arrived as `type: "partial"`, since Paddle
+  defaults `type` to partial whenever items are listed, and was ignored. An adjustment now counts as
+  full when its `totals.total` covers what the buyer was charged (tax-inclusive) in the same
+  currency, or it says `type: "full"`. If there's no amount to compare, every item must say "full".
+  Anything less is partial and keeps Pro.
 - [x] **A `chargeback_warning` turns Pro off — decided.** Paddle raises one on an early fraud
   warning and refunds the buyer automatically. It was first built as *ignored*, which let such a
   buyer keep Pro; the owner ruled it ends Pro like any full refund (see the refund policy above).
@@ -1046,6 +1053,26 @@ Track choices here so the "why" isn't lost.
 
 ## Changelog
 
+- **2026-11-30** — **Hotfix: a full refund from Paddle's dashboard left the buyer Pro.** In the sandbox
+  run, the owner refunded the whole $60.00 purchase. Paddle said "Full refund issued", but both
+  adjustment events carried `type: "partial"` at the top level (with one item marked `"full"`), and
+  `apply_paddle_event` trusted the label. It now decides "full" by **money**: `totals.total` at least
+  the purchase's tax-inclusive `total`, in the same currency (6000 against 6000 here: 5357 plus 12%
+  VAT). A top-level `"full"` still counts. With no amount to compare, all items must say "full",
+  the conservative reading.
+
+  Fullness needs the purchase now, so an approved adjustment for an unseen transaction fails and is
+  retried rather than ignored and lost. The fix is in a **new** migration,
+  `20261130073159_refund_full_by_amount.sql`, which redefines the function with `create or
+  replace`; the 3c migration is already in production and wasn't touched.
+
+  **TDD'd** against a fixture built from the real payload (fake ids). Three behaviour tests were
+  watched fail first, with four guards for partial, pre-tax-only and other-currency refunds and the
+  conservative fallback. One existing guard was re-sized: it had relabelled a whole-amount warning
+  as partial, which is now correctly full. **304 tests pass.**
+
+  The refund that was already ignored is fixed by hand: delete its `webhook_events` row, then replay
+  the notification from Paddle.
 - **2026-11-30** — **Hotfix: `Sentry.init` was crashing every Edge Function in production.** After
   #4 deployed, `paddle-webhook` answered `500 WORKER_ERROR` to every request, a junk POST included,
   and `create-checkout` and `sync-purchase` share the same module. With a real DSN set, init ran at
