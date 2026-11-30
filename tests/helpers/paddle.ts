@@ -46,12 +46,15 @@ export function completedEvent(opts: {
   priceId?: string;
   occurredAt?: string;
   eventId?: string;
+  // What the buyer was charged, in minor units. `total` becomes both total
+  // and grand_total — tax-inclusive, as Paddle reports it.
+  totals?: { subtotal: string; tax: string; total: string };
 }): PaddleEvent {
   const e = loadFixture("transaction.completed");
   const data = e.data as Record<string, unknown> & {
     id: string;
     items: { price: { id: string } }[];
-    details: { line_items: { price_id: string }[] };
+    details: { line_items: { price_id: string }[]; totals: Record<string, string> };
     custom_data: Record<string, string> | null;
     checkout: { url: string };
   };
@@ -59,6 +62,10 @@ export function completedEvent(opts: {
   if (opts.occurredAt) e.occurred_at = opts.occurredAt;
   data.id = opts.txn;
   data.checkout.url = data.checkout.url.replace(/_ptxn=.*$/, `_ptxn=${opts.txn}`);
+  if (opts.totals) {
+    const { subtotal, tax, total } = opts.totals;
+    data.details.totals = { ...data.details.totals, subtotal, tax, total, grand_total: total };
+  }
   if (opts.priceId) {
     data.items[0].price.id = opts.priceId;
     data.details.line_items[0].price_id = opts.priceId;
@@ -76,6 +83,7 @@ export type AdjustmentKind =
   | "refund-pending"
   | "refund-approved"
   | "refund-partial"
+  | "refund-dashboard-full"
   | "chargeback"
   | "chargeback-warning"
   | "chargeback-reverse";
@@ -84,6 +92,9 @@ const adjustmentFixture: Record<AdjustmentKind, string> = {
   "refund-pending": "adjustment.created.refund-pending",
   "refund-approved": "adjustment.updated.refund-approved",
   "refund-partial": "adjustment.updated.refund-partial-approved",
+  // What Paddle really sends for a whole-purchase refund made from its
+  // dashboard: every cent back, yet labelled type "partial" (2026-11-30).
+  "refund-dashboard-full": "adjustment.updated.refund-dashboard-full",
   chargeback: "adjustment.created.chargeback",
   // Raised by Paddle on an early fraud warning, already approved — and Paddle
   // refunds the buyer when it raises one, to head the chargeback off.

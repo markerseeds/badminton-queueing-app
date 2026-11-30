@@ -257,8 +257,10 @@ lets out-of-order delivery, buying twice and partial refunds need no special cas
 "turn Pro off" event that can overtake the "turn it on" one. A plan written by hand into
 `entitlements` is overwritten by the next event for that account.
 
-Every path to a plan change goes through **`apply_paddle_event(p_event, p_price_id)`**
-([supabase/migrations/20261124112531_phase3c_purchases.sql](supabase/migrations/20261124112531_phase3c_purchases.sql)):
+Every path to a plan change goes through **`apply_paddle_event(p_event, p_price_id)`** — created by
+[20261124112531_phase3c_purchases.sql](supabase/migrations/20261124112531_phase3c_purchases.sql) and
+**currently defined by
+[20261130073159_refund_full_by_amount.sql](supabase/migrations/20261130073159_refund_full_by_amount.sql)**:
 the webhook, and "Verify purchase" (which wraps an API transaction as a made-up
 `sync:<txn>:<updated_at>` event). It is `SECURITY INVOKER` and callable by `service_role` alone.
 Rules a change must keep:
@@ -271,14 +273,21 @@ Rules a change must keep:
   the webhook answers 500 — so Paddle's retry (60 over ~2 days live, 3 over ~2 min in the sandbox)
   runs it again. Marking a failure processed would turn every retry into a silent `duplicate`.
 - **Order by `occurred_at`, never by delivery.** An event older than its purchase's `last_event_at`
-  is `stale` and changes nothing. A refund for a transaction never seen **fails** (P0002) rather than
-  being ignored: the likeliest cause is that its `transaction.completed` hasn't arrived yet.
+  is `stale` and changes nothing. An approved adjustment for a transaction never seen **fails**
+  (P0002) rather than being ignored: the likeliest cause is that its `transaction.completed` hasn't
+  arrived yet, and its fullness can't be judged without the purchase anyway.
 - **"Ours"** = sells `p_price_id` **or** create-checkout already wrote a pending row for it. The price
   is a parameter (it differs between sandbox and live and lives with the functions' secrets); the
   pending-row arm keeps a checkout opened just before a price change from being ignored after the
   customer paid.
 - **The refund policy is one condition**: only an *approved, full* refund / chargeback /
-  chargeback_warning / chargeback_reverse changes anything. A chargeback warning is recorded as
+  chargeback_warning / chargeback_reverse changes anything. **"Full" is decided by money, never by
+  Paddle's `type` label alone** (2026-11-30): a whole-purchase refund made from Paddle's dashboard
+  arrives as `type: "partial"` — Paddle defaults it to partial whenever items are listed — and was
+  ignored, leaving the buyer Pro. Full = top-level `type` "full", **or** `totals.total` ≥ the
+  purchase's `total` in the same currency (both tax-inclusive minor units; `total` stores
+  `grand_total`), **or**, when there is no money to compare (null purchase total, missing amount or
+  currency), every item saying "full". Anything else keeps Pro — the conservative reading. A chargeback warning is recorded as
   `refunded` — Paddle refunds the buyer when it raises one — which is also why a later
   `chargeback_reverse` doesn't restore it (a reversal only returns what a chargeback held).
   Pending, rejected and partial adjustments, credits and a warning's reversal are `ignored`.
@@ -352,6 +361,10 @@ removes it. Both commands pass the CLI's own `--yes` (besides npx's): 3.x accept
 
 Write every migration to be safely re-runnable (`if not exists`, `drop policy if exists`, `do $$` blocks
 for publication changes) — they get replayed against fresh stacks constantly.
+
+**Never edit a migration that has reached production** — `db push` won't re-run it there, so the edit
+would only ever exist locally and in CI. Redefine with `create or replace` in a new one instead, as
+`20261130073159_refund_full_by_amount.sql` does for `apply_paddle_event`.
 
 A new table needs three things:
 

@@ -337,15 +337,24 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
 
   // Not a red test: it passes before the change too, and is here so the change
   // can't overreach. "The same as an approved full refund" includes the
-  // partial rule — part of the money back leaves Pro in place.
+  // partial rule — part of the money back leaves Pro in place. Partial by
+  // AMOUNT, not just by label: since 2026-11-30 a whole-amount warning counts
+  // as full whatever its `type` says.
   it("ignores a partial chargeback warning, like a partial refund", async () => {
     const userId = await buyer();
     const txn = transaction();
     await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
     const partial = adjustmentEvent("chargeback-warning", { txn, occurredAt: at(-20) });
-    const data = partial.data as { type: string; items: { type: string }[] };
+    const data = partial.data as {
+      type: string;
+      items: { type: string; amount: string; totals: Record<string, string> }[];
+      totals: Record<string, string>;
+    };
     data.type = "partial";
     data.items[0].type = "partial";
+    data.items[0].amount = "1000";
+    data.items[0].totals = { subtotal: "833", tax: "167", total: "1000" };
+    data.totals = { ...data.totals, subtotal: "833", tax: "167", total: "1000" };
 
     const result = await apply(partial);
 
@@ -423,6 +432,152 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
     expect(retry).toMatchObject({ outcome: "applied", plan: "free" });
     expect((await getWebhookEvent(svc, refund.event_id))!.attempts).toBe(2);
     expect(await accountPlan(svc, userId)).toBe("free");
+  });
+});
+
+// Found in the sandbox run on 2026-11-30: the owner refunded the whole purchase
+// from Paddle's dashboard and both adjustment events arrived as type "partial",
+// so the account stayed Pro. Paddle defaults `type` to partial whenever items
+// are listed, so the label can't be trusted. An adjustment is full when its
+// money covers the purchase: totals.total (tax-inclusive minor units) at least
+// the purchase's charged total, in the same currency. A top-level "full" still
+// counts. Without amounts to compare, only every item saying "full" counts.
+describe("apply_paddle_event — a refund is full by its amount, not its label", () => {
+  // The purchase the sandbox run made: $60.00 charged, 12% VAT included.
+  const SIXTY = { subtotal: "5357", tax: "643", total: "6000" };
+
+  function sized(
+    kind: Parameters<typeof adjustmentEvent>[0],
+    opts: Parameters<typeof adjustmentEvent>[1],
+    amount: { total: string; subtotal: string; tax: string; currency?: string; itemType?: string },
+  ) {
+    const e = adjustmentEvent(kind, opts);
+    const data = e.data as {
+      items: { type: string; amount: string; totals: Record<string, string> }[];
+      totals: Record<string, string>;
+      currency_code: string;
+    };
+    const { total, subtotal, tax } = amount;
+    data.items[0].amount = total;
+    data.items[0].totals = { subtotal, tax, total };
+    if (amount.itemType) data.items[0].type = amount.itemType;
+    data.totals = { ...data.totals, subtotal, tax, total, currency_code: amount.currency ?? "USD" };
+    data.currency_code = amount.currency ?? "USD";
+    return e;
+  }
+
+  it("turns Pro off for a whole-purchase refund labelled partial", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30), totals: SIXTY }));
+
+    expect((await getPurchase(svc, txn))!.total).toBe(6000);
+
+    const result = await apply(adjustmentEvent("refund-dashboard-full", { txn, occurredAt: at(-1) }));
+
+    expect(result).toMatchObject({ outcome: "applied", plan: "free", plan_changed: true });
+    const purchase = await getPurchase(svc, txn);
+    expect(purchase!.status).toBe("refunded");
+    expect(purchase!.revoked_at).not.toBeNull();
+  });
+
+  it("keeps Pro through a refund smaller than the purchase", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30), totals: SIXTY }));
+
+    const result = await apply(
+      sized("refund-dashboard-full", { txn, occurredAt: at(-1) }, { total: "1000", subtotal: "893", tax: "107" }),
+    );
+
+    expect(result.outcome).toBe("ignored");
+    expect(await accountPlan(svc, userId)).toBe("pro");
+  });
+
+  // Both sides are tax-inclusive: totals.total against what the buyer was
+  // charged (grand_total). Refunding the pre-tax price alone leaves the tax
+  // with the seller, so it is a partial refund.
+  it("treats a refund of the pre-tax amount alone as partial", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30), totals: SIXTY }));
+
+    const result = await apply(
+      sized("refund-dashboard-full", { txn, occurredAt: at(-1) }, { total: "5357", subtotal: "4783", tax: "574" }),
+    );
+
+    expect(result.outcome).toBe("ignored");
+    expect(await accountPlan(svc, userId)).toBe("pro");
+  });
+
+  it("doesn't count an amount in another currency", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30), totals: SIXTY }));
+
+    const result = await apply(
+      sized(
+        "refund-dashboard-full",
+        { txn, occurredAt: at(-1) },
+        { total: "6000", subtotal: "5357", tax: "643", currency: "EUR" },
+      ),
+    );
+
+    expect(result.outcome).toBe("ignored");
+    expect(await accountPlan(svc, userId)).toBe("pro");
+  });
+
+  // A row whose total was never recorded (create-checkout's pending row, when
+  // the refund lands before transaction.completed) has nothing to compare, so
+  // the items decide — all of them must say full.
+  it("falls back to every item saying full when the purchase has no total", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await seedPurchase(svc, { userId, transactionId: txn });
+
+    const result = await apply(
+      sized(
+        "refund-dashboard-full",
+        { txn, occurredAt: at(-1) },
+        { total: "6000", subtotal: "5357", tax: "643", itemType: "full" },
+      ),
+    );
+
+    expect(result.outcome).toBe("applied");
+    expect((await getPurchase(svc, txn))!.status).toBe("refunded");
+  });
+
+  it("stays conservative without a total when the items don't all say full", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await seedPurchase(svc, { userId, transactionId: txn });
+
+    const result = await apply(
+      sized(
+        "refund-dashboard-full",
+        { txn, occurredAt: at(-1) },
+        { total: "6000", subtotal: "5357", tax: "643", itemType: "partial" },
+      ),
+    );
+
+    expect(result.outcome).toBe("ignored");
+    expect((await getPurchase(svc, txn))!.status).toBe("pending");
+  });
+
+  // Fullness now needs the purchase, so an approved refund for a transaction
+  // never seen fails (as a type-"full" one always did) instead of being
+  // ignored: Paddle's retry then applies it once transaction.completed lands,
+  // rather than the refund being lost for good.
+  it("fails a labelled-partial refund for an unseen transaction, then applies it on retry", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    const refund = adjustmentEvent("refund-dashboard-full", { txn, occurredAt: at(-1) });
+
+    expect(await apply(refund)).toMatchObject({ outcome: "failed", sqlstate: "P0002" });
+
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30), totals: SIXTY }));
+    expect(await apply(refund)).toMatchObject({ outcome: "applied", plan: "free" });
+    expect((await getPurchase(svc, txn))!.status).toBe("refunded");
   });
 });
 
