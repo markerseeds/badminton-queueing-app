@@ -301,10 +301,10 @@ before creating a new transaction, which is what stops a late webhook from becom
 [supabase/functions/](supabase/functions/) holds `paddle-webhook` (`verify_jwt = false` in
 config.toml — the Paddle-Signature HMAC is its authentication), `create-checkout` and
 `sync-purchase`. **The request logic is pure TypeScript in `_shared/`** (`webhook.ts`,
-`checkout.ts`, `sync.ts`, `paddleApi.ts`, `paddleSignature.ts`, `paddleEvents.ts`, `http.ts`) taking
-its database, Paddle and reporter as arguments, so vitest drives it with recorders
-(`tests/logic/`). Only `runtime.ts`, `sentry.ts` and the `index.ts` entries touch `Deno.*` or `npm:`
-— keep it that way, or vitest can't import the logic.
+`checkout.ts`, `sync.ts`, `paddleApi.ts`, `paddleSignature.ts`, `paddleEvents.ts`, `http.ts`,
+`monitoring.ts`) taking its database, Paddle, Sentry and reporter as arguments, so vitest drives it
+with recorders (`tests/logic/`). Only `runtime.ts`, `sentry.ts` and the `index.ts` entries touch
+`Deno.*` or `npm:` — keep it that way, or vitest can't import the logic.
 
 `supabase/functions/` is excluded from the root tsconfig and ESLint; `npm run functions:check`
 (`deno check`) is its type check, and CI runs it. Pin `npm:` versions exactly. Deno 2.9 refuses a
@@ -317,6 +317,17 @@ are set by hand with `supabase secrets set`; no build pushes them
 and must match the key's `_sdbx_`/`_live_` marker — misconfigured money fails loudly. Sentry is
 Edge-Functions-only (app-wide monitoring is Phase 5): default integrations off, tags inside
 `withScope`, `flush` before every response, a no-op without a DSN.
+
+**Sentry must never be able to take a function down** ([monitoring.ts](supabase/functions/_shared/monitoring.ts)).
+On 2026-11-30 every request to all three functions answered `500 WORKER_ERROR` in production — a
+junk POST included — because `Sentry.init` ran at module load and its client-report timer crashed
+the worker: `@sentry/deno` passes a `setInterval` result to `Deno.unrefTimer`, which Supabase's
+edge runtime rejects (`TypeError: expected f64`). Hence `sendClientReports: false` (with it,
+`startClientReportTracking` returns before the timer), and every Sentry call — env read, init,
+capture, flush — inside a try that logs and carries on. Both layers were proven against the real
+local runtime, each on its own. It hid because nothing local or in CI had a DSN, so init never ran:
+**`tests/fixtures/functions.env` now carries a dummy one** (a closed local port), and the HTTP suite
+fails without the fix. Don't remove it.
 
 ### Pure logic stays pure
 

@@ -1,71 +1,31 @@
-// The Sentry-backed Reporter, following Supabase's guide for Edge Functions
-// (supabase.com/docs/guides/functions/examples/sentry-monitoring).
+// The Sentry-backed Reporter, wired for Deno. The logic — what init is given
+// and why, and the rule that a broken Sentry can never stop a function from
+// booting or answering — lives in monitoring.ts, where vitest tests it with a
+// fake SDK. This file only hands the real one in.
 //
 // Scoped to the Edge Functions on purpose: this is where a failure costs a
 // customer money — a webhook that 500s is someone who paid and got nothing.
 // App-wide monitoring is Phase 5.
 //
-// Two rules from that guide shape everything here:
-//   * the Deno SDK doesn't instrument Deno.serve, so there is no per-request
-//     scope — default integrations stay off, and every report sets its tags
-//     inside its own withScope rather than on the global scope;
-//   * the isolate can be frozen as soon as the response is sent, so every
-//     report is flushed before the handler returns.
-//
-// Without SENTRY_DSN nothing is sent, and reports still go to the function's
-// log, which is where the local stack and the dashboard show them.
+// The static import below is the one module-load step that can't be wrapped
+// in a try. A failed import would fail the bundle at deploy, not a worker at
+// request time; everything after it is inside startMonitoring's try.
 
 import * as Sentry from "npm:@sentry/deno@11.16.0";
-import type { Reporter, ReportTags } from "./report.ts";
+import { createReporter, startMonitoring, type SentryLike } from "./monitoring.ts";
+import type { Reporter } from "./report.ts";
 
-const dsn = Deno.env.get("SENTRY_DSN") || undefined;
+// A plain assignment, not a cast, so deno check holds the real SDK to the
+// shape monitoring.ts relies on.
+const sdk: SentryLike = Sentry;
 
-if (dsn) {
-  Sentry.init({
-    dsn,
-    defaultIntegrations: false,
-    // Errors only. Tracing a handful of webhook calls a day isn't worth the
-    // free plan's quota.
-    tracesSampleRate: 0,
-    // Keeps sandbox purchases apart from real ones in the Sentry UI.
-    environment: Deno.env.get("PADDLE_ENV") ?? "unknown",
-  });
-  Sentry.setTag("region", Deno.env.get("SB_REGION"));
-  Sentry.setTag("execution_id", Deno.env.get("SB_EXECUTION_ID"));
-}
-
-function setTags(scope: Sentry.Scope, functionName: string, tags: ReportTags = {}): void {
-  scope.setTag("function", functionName);
-  for (const [key, value] of Object.entries(tags)) {
-    if (value !== null && value !== undefined) scope.setTag(key, String(value));
-  }
-}
-
-function logLine(functionName: string, text: string, tags: ReportTags = {}): void {
-  console.error(`[${functionName}] ${text} ${JSON.stringify(tags)}`);
-}
+const monitoring = startMonitoring(sdk, () => ({
+  dsn: Deno.env.get("SENTRY_DSN") || undefined,
+  environment: Deno.env.get("PADDLE_ENV"),
+  region: Deno.env.get("SB_REGION"),
+  executionId: Deno.env.get("SB_EXECUTION_ID"),
+}));
 
 export function sentryReporter(functionName: string): Reporter {
-  return {
-    async exception(error, tags) {
-      logLine(functionName, error instanceof Error ? error.stack ?? error.message : String(error), tags);
-      if (!dsn) return;
-      Sentry.withScope((scope) => {
-        setTags(scope, functionName, tags);
-        Sentry.captureException(error);
-      });
-      await Sentry.flush(2000);
-    },
-
-    async message(level, message, tags) {
-      logLine(functionName, `${level}: ${message}`, tags);
-      if (!dsn) return;
-      Sentry.withScope((scope) => {
-        setTags(scope, functionName, tags);
-        scope.setLevel(level);
-        Sentry.captureMessage(message);
-      });
-      await Sentry.flush(2000);
-    },
-  };
+  return createReporter(sdk, functionName, monitoring);
 }

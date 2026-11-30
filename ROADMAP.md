@@ -1046,6 +1046,20 @@ Track choices here so the "why" isn't lost.
 
 ## Changelog
 
+- **2026-11-30** — **Hotfix: `Sentry.init` was crashing every Edge Function in production.** After
+  #4 deployed, `paddle-webhook` answered `500 WORKER_ERROR` to every request, a junk POST included,
+  and `create-checkout` and `sync-purchase` share the same module. With a real DSN set, init ran at
+  module load and started Sentry's client-report timer. `@sentry/deno` 11.16.0 hands that timer to
+  `Deno.unrefTimer`, and Supabase's edge runtime rejects it (`TypeError: expected f64`), killing the
+  worker. It hid because no local or CI run had a DSN, so init never ran. **The local edge runtime
+  reproduces it exactly** once one is set. Fixed twice over:
+  - `sendClientReports: false`, which skips the timer;
+  - every Sentry call wrapped so a failure is logged and the function keeps answering (new
+    `_shared/monitoring.ts`, with 7 unit tests).
+
+  The HTTP suite now runs with a dummy DSN, locally and in CI. It failed 11/11 before the fix and
+  passes after, and the try/catch alone was shown to survive the real crash. **297 tests pass.**
+  Proof in production comes from the owner's DSN, which stays set.
 - **2026-11-30** — **A chargeback warning now turns Pro off** (owner's decision). Paddle raises one on
   an early fraud warning and has already refunded the buyer, so `apply_paddle_event` records it as a
   refund. A later `chargeback_reverse` therefore doesn't restore it, while a real chargeback's
