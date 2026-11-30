@@ -100,6 +100,23 @@ export function listPendingWith(db: SupabaseClient) {
   };
 }
 
+// The per-account checkout lease (20261130180500_checkout_lease.sql). A refused
+// claim is an answer, not an error: another checkout holds the lease.
+export function claimCheckoutWith(db: SupabaseClient) {
+  return async (userId: string): Promise<boolean> => {
+    const { data, error } = await db.rpc("claim_checkout", { p_user_id: userId });
+    if (error) throw error;
+    return data === true;
+  };
+}
+
+export function releaseCheckoutWith(db: SupabaseClient) {
+  return async (userId: string): Promise<void> => {
+    const { error } = await db.rpc("release_checkout", { p_user_id: userId });
+    if (error) throw error;
+  };
+}
+
 export function insertPendingWith(db: SupabaseClient) {
   return async (row: {
     user_id: string;

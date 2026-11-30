@@ -4,7 +4,7 @@ import {
   type CheckoutDeps,
   type CheckoutUser,
 } from "../../supabase/functions/_shared/checkout.ts";
-import type { SyncResult } from "../../supabase/functions/_shared/sync.ts";
+import { IncompleteCheckError, type SyncResult } from "../../supabase/functions/_shared/sync.ts";
 import type { Reporter } from "../../supabase/functions/_shared/report.ts";
 import { PaddleApiError } from "../../supabase/functions/_shared/paddleApi.ts";
 
@@ -20,6 +20,8 @@ const REAL: CheckoutUser = {
   emailVerified: true,
   isAnonymous: false,
 };
+
+const NOTHING_FOUND: SyncResult = { plan: "free", processing: false, open: [] };
 
 function request(opts: { token?: string | null; method?: string } = {}) {
   const headers: Record<string, string> = { "content-type": "application/json" };
@@ -54,9 +56,19 @@ function setup(overrides: Partial<CheckoutDeps> = {}, user: CheckoutUser | null 
       calls.push("accountPlan");
       return "free";
     },
+    claimCheckout: async () => {
+      calls.push("claim");
+      return true;
+    },
+    releaseCheckout: async () => {
+      calls.push("release");
+    },
     reconcile: async (): Promise<SyncResult> => {
       calls.push("reconcile");
-      return { plan: "free", checked: 0, applied: 0, processing: false };
+      return NOTHING_FOUND;
+    },
+    cancelTransaction: async (id) => {
+      calls.push(`cancel:${id}`);
     },
     findOrCreateCustomer: async (email) => {
       calls.push(`customer:${email}`);
@@ -86,10 +98,12 @@ describe("handleCreateCheckout", () => {
     expect(t.calls).toEqual([
       "getUser:user-jwt",
       "accountPlan",
+      "claim",
       "reconcile",
       "customer:sam@example.com",
       "transaction:pri_pro:ctm_1",
       "insertPending",
+      "release",
     ]);
     expect(t.pending).toEqual([
       {
@@ -180,7 +194,7 @@ describe("handleCreateCheckout", () => {
     const t = setup({
       reconcile: async () => {
         t.calls.push("reconcile");
-        return { plan: "pro", checked: 1, applied: 1, processing: false };
+        return { plan: "pro", processing: false, open: [] };
       },
     });
 
@@ -189,17 +203,165 @@ describe("handleCreateCheckout", () => {
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ code: "already_pro" });
     expect(t.calls).not.toContain("insertPending");
+    expect(t.calls.at(-1)).toBe("release");
   });
 
   it("refuses while an earlier payment is still being processed", async () => {
     const t = setup({
-      reconcile: async () => ({ plan: "free", checked: 1, applied: 0, processing: true }),
+      reconcile: async () => ({ plan: "free", processing: true, open: [] }),
     });
 
     const res = await handleCreateCheckout(request(), t.deps);
 
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ code: "payment_processing" });
+  });
+
+  // Review L3: fail closed. If the earlier payments can't be confirmed — Paddle
+  // timed out, or a completed one couldn't be applied — a new checkout could be
+  // a second charge, so none is opened.
+  it("answers 503 and opens nothing when it can't confirm an earlier payment", async () => {
+    const t = setup({
+      reconcile: async () => {
+        throw new IncompleteCheckError("Paddle timed out on txn_earlier");
+      },
+    });
+
+    const res = await handleCreateCheckout(request(), t.deps);
+
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: "payment_unconfirmed" });
+    expect(t.calls).not.toContain("customer:sam@example.com");
+    expect(t.pending).toEqual([]);
+    expect(t.reports[0]).toMatchObject({ level: "exception" });
+    expect(t.calls.at(-1)).toBe("release");
+  });
+
+  // Review L4. Every tap of Buy used to create a new transaction, and each
+  // abandoned one stayed payable at its checkout URL. The newest one still open
+  // is handed back instead, and the others are cancelled.
+  describe("an earlier checkout still open to pay", () => {
+    it("is reused instead of creating another", async () => {
+      const t = setup({
+        reconcile: async () => ({
+          plan: "free",
+          processing: false,
+          open: [{ id: "txn_open", sellsPrice: true }],
+        }),
+      });
+
+      const res = await handleCreateCheckout(request(), t.deps);
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ transactionId: "txn_open" });
+      expect(t.calls).not.toContain("customer:sam@example.com");
+      expect(t.pending).toEqual([]);
+    });
+
+    it("is the newest one, and the older ones are cancelled", async () => {
+      const t = setup({
+        reconcile: async () => ({
+          plan: "free",
+          processing: false,
+          open: [
+            { id: "txn_newer", sellsPrice: true },
+            { id: "txn_older", sellsPrice: true },
+          ],
+        }),
+      });
+
+      const res = await handleCreateCheckout(request(), t.deps);
+
+      expect(await res.json()).toEqual({ transactionId: "txn_newer" });
+      expect(t.calls).toContain("cancel:txn_older");
+      expect(t.calls).not.toContain("cancel:txn_newer");
+    });
+
+    // A checkout opened before a price change would sell the old price.
+    it("is cancelled and replaced when it sells a price this app no longer does", async () => {
+      const t = setup({
+        reconcile: async () => ({
+          plan: "free",
+          processing: false,
+          open: [{ id: "txn_retired_price", sellsPrice: false }],
+        }),
+      });
+
+      const res = await handleCreateCheckout(request(), t.deps);
+
+      expect(await res.json()).toEqual({ transactionId: "txn_new" });
+      expect(t.calls).toContain("cancel:txn_retired_price");
+      expect(t.calls).toContain("insertPending");
+    });
+
+    it("doesn't stop the checkout when an old one can't be cancelled", async () => {
+      const t = setup({
+        reconcile: async () => ({
+          plan: "free",
+          processing: false,
+          open: [
+            { id: "txn_newer", sellsPrice: true },
+            { id: "txn_older", sellsPrice: true },
+          ],
+        }),
+        cancelTransaction: async () => {
+          throw new PaddleApiError(400, "transaction_status_invalid", "cannot cancel");
+        },
+      });
+
+      const res = await handleCreateCheckout(request(), t.deps);
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ transactionId: "txn_newer" });
+      expect(t.reports[0]).toMatchObject({ level: "exception" });
+    });
+  });
+
+  // Review L4, two tabs: both would find nothing open and both create a
+  // transaction. The per-account lease makes the second wait; its retry then
+  // reuses the first's transaction.
+  describe("two checkouts at once", () => {
+    it("tells the second to try again, starting nothing", async () => {
+      const t = setup({
+        claimCheckout: async () => {
+          t.calls.push("claim");
+          return false;
+        },
+      });
+
+      const res = await handleCreateCheckout(request(), t.deps);
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ code: "checkout_in_progress" });
+      expect(t.calls).toEqual(["getUser:user-jwt", "accountPlan", "claim"]);
+    });
+
+    it("lets the lease go when the checkout fails", async () => {
+      const t = setup({
+        createTransaction: async () => {
+          throw new PaddleApiError(400, "bad_request", "price is archived");
+        },
+      });
+
+      const res = await handleCreateCheckout(request(), t.deps);
+
+      expect(res.status).toBe(502);
+      expect(t.calls.at(-1)).toBe("release");
+    });
+
+    it("answers 500 when the lease can't be claimed at all", async () => {
+      const t = setup({
+        claimCheckout: async () => {
+          throw new Error("database unreachable");
+        },
+      });
+
+      const res = await handleCreateCheckout(request(), t.deps);
+
+      expect(res.status).toBe(500);
+      expect(t.calls).not.toContain("reconcile");
+      expect(t.reports[0]).toMatchObject({ level: "exception", text: "database unreachable" });
+    });
   });
 
   it("answers 502 and reports when Paddle refuses, recording nothing", async () => {

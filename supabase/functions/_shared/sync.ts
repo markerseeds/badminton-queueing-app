@@ -8,6 +8,7 @@
 // buyer whose payment went through is never handed a second checkout.
 
 import { bearerToken, corsHeaders, json, type AuthUser } from "./http.ts";
+import { PaddleApiError } from "./paddleApi.ts";
 import { syncEventFor } from "./paddleEvents.ts";
 import type { Reporter } from "./report.ts";
 import type { ApplyResult } from "./webhook.ts";
@@ -21,34 +22,86 @@ export type SyncDeps = {
   applyEvent: (event: unknown, priceId: string) => Promise<ApplyResult>;
   accountPlan: (userId: string) => Promise<"free" | "pro">;
   reporter: Reporter;
+  // create-checkout's mode (review L3). Its caller is about to start a new
+  // checkout, so an earlier payment it couldn't confirm — Paddle unreachable
+  // or rate-limiting, or a completed transaction the database refused — stops
+  // the check with an IncompleteCheckError instead of being skipped: skipping
+  // it is how a buyer whose webhook is late gets charged twice. "Verify
+  // purchase" leaves this off and checks what it can.
+  failClosed?: boolean;
 };
+
+// A pending transaction Paddle still shows as payable — draft or ready — which
+// create-checkout reuses rather than creating another (review L4).
+export type OpenTransaction = { id: string; sellsPrice: boolean };
 
 export type SyncResult = {
   plan: "free" | "pro";
-  checked: number;
-  applied: number;
   // A transaction is `paid` — the card was charged — but Paddle hasn't marked
   // it completed yet. Nothing to apply, but no new checkout should start.
   processing: boolean;
+  // Newest first, as listPending gives them.
+  open: OpenTransaction[];
 };
+
+export class IncompleteCheckError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IncompleteCheckError";
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Review L2. Paddle keeps a refunded transaction `completed`; only its adjusted
+// totals — what is left after approved adjustments — say the money went back.
+// Nothing left means nothing paid, so there is nothing to grant. A partial
+// refund leaves money paid and is applied as usual; with no adjusted totals at
+// all, the status decides alone, as before.
+function moneyReturned(transaction: Record<string, unknown>): boolean {
+  const details = isRecord(transaction.details) ? transaction.details : {};
+  const adjusted = isRecord(details.adjusted_totals) ? details.adjusted_totals : null;
+  const left = adjusted ? (adjusted.grand_total ?? adjusted.total) : undefined;
+  return typeof left === "string" && /^-?[0-9]+$/.test(left) && Number(left) <= 0;
+}
+
+function sellsPrice(transaction: Record<string, unknown>, priceId: string): boolean {
+  const items = Array.isArray(transaction.items) ? transaction.items : [];
+  return items.some(
+    (i) => isRecord(i) && ((isRecord(i.price) && i.price.id === priceId) || i.price_id === priceId),
+  );
+}
 
 export async function syncPendingPurchases(userId: string, deps: SyncDeps): Promise<SyncResult> {
   const pending = await deps.listPending(userId);
-  let applied = 0;
   let processing = false;
+  const open: OpenTransaction[] = [];
 
   for (const { provider_transaction_id: id } of pending) {
     let transaction: Record<string, unknown>;
     try {
       transaction = await deps.getTransaction(id);
     } catch (e) {
-      // One unreachable transaction shouldn't hide another that completed.
+      // Paddle has never heard of it: a transaction from the other environment,
+      // like a sandbox purchase checked against the live API after the switch.
+      // It wasn't paid here, so there is nothing to find and nothing to report.
+      if (e instanceof PaddleApiError && e.status === 404) continue;
       await deps.reporter.exception(e, { function: "sync-purchase", transaction_id: id });
+      if (deps.failClosed) {
+        throw new IncompleteCheckError(`Couldn't check earlier transaction ${id} with Paddle`);
+      }
+      // One unreachable transaction shouldn't hide another that completed.
       continue;
     }
 
+    if (transaction.status === "draft" || transaction.status === "ready") {
+      open.push({ id, sellsPrice: sellsPrice(transaction, deps.priceId) });
+      continue;
+    }
     if (transaction.status === "paid") processing = true;
-    if (transaction.status !== "completed") continue;
+    if (transaction.status !== "completed" || moneyReturned(transaction)) continue;
 
     const result = await deps.applyEvent(syncEventFor(transaction), deps.priceId);
     if (result.outcome === "failed") {
@@ -62,12 +115,13 @@ export async function syncPendingPurchases(userId: string, deps: SyncDeps): Prom
           sqlstate: result.sqlstate,
         },
       );
-    } else if (result.outcome === "applied") {
-      applied++;
+      if (deps.failClosed) {
+        throw new IncompleteCheckError(`Couldn't apply earlier transaction ${id}`);
+      }
     }
   }
 
-  return { plan: await deps.accountPlan(userId), checked: pending.length, applied, processing };
+  return { plan: await deps.accountPlan(userId), processing, open };
 }
 
 export type SyncHandlerDeps = {

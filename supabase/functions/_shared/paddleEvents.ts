@@ -114,16 +114,21 @@ export function parsePaddleEvent(
 // that has changed since gets a fresh id. Paddle's own ids start `evt_`, so the
 // two can never collide.
 //
-// occurred_at is the transaction's updated_at: a sync that runs after the real
-// webhook carries an older time than it and is therefore stale, and one that
-// runs before it is simply overtaken — either way, nothing is applied twice.
+// occurred_at is when the transaction was billed — when the payment happened —
+// not its updated_at, which moves whenever Paddle touches the transaction, a
+// refund included (review L2): dated by updated_at, a sync run after a refund
+// claimed to be newer than it. updated_at falls back in for a transaction
+// with no billed_at, and stays in the event id either way, which is what
+// makes a repeat sync a duplicate and a changed transaction a new event. A
+// sync that runs after the real webhook is stale or a no-op; one that runs
+// before it is overtaken — either way, nothing is applied twice.
 export function syncEventFor(transaction: Record<string, unknown>): PaddleEventPayload {
   const id = String(transaction.id);
   const updatedAt = String(transaction.updated_at);
   return {
     event_id: `sync:${id}:${updatedAt}`,
     event_type: "transaction.completed",
-    occurred_at: updatedAt,
+    occurred_at: str(transaction.billed_at) ?? updatedAt,
     data: transaction,
   };
 }

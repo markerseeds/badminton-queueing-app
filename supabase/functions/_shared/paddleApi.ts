@@ -138,6 +138,13 @@ export function createPaddleApi(
     async getTransaction(id: string): Promise<PaddleTransaction> {
       return (await request("GET", `/transactions/${encodeURIComponent(id)}`)) as PaddleTransaction;
     },
+
+    // A draft or ready transaction stays payable at its checkout URL until it
+    // is cancelled — which is how create-checkout retires the abandoned ones
+    // it won't reuse. Paddle refuses to cancel anything further along.
+    async cancelTransaction(id: string): Promise<void> {
+      await request("PATCH", `/transactions/${encodeURIComponent(id)}`, { status: "canceled" });
+    },
   };
 }
 
