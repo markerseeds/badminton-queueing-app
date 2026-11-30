@@ -258,6 +258,9 @@ export type PurchaseRow = {
   created_at: string;
   completed_at: string | null;
   revoked_at: string | null;
+  // Set once the purchase's approved refunds reach its price, and never cleared
+  // by a chargeback or its reversal (2026-11-30).
+  refunded_at: string | null;
   last_event_at: string | null;
 };
 
@@ -270,6 +273,9 @@ export type WebhookEventRow = {
   attempts: number;
   processed_at: string | null;
   outcome: string | null;
+  // Why an event was ignored or stale, e.g. "not_ours" or "already_recorded".
+  reason: string | null;
+  transaction_id: string | null;
   error: string | null;
 };
 
@@ -281,6 +287,9 @@ export type ApplyResult = {
   user_id?: string | null;
   plan?: "free" | "pro" | null;
   plan_changed?: boolean;
+  reason?: string | null;
+  purchase_status?: PurchaseRow["status"] | null;
+  already_pro?: boolean;
   sqlstate?: string;
   error?: string;
 };

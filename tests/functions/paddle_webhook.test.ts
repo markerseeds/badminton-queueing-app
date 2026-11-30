@@ -10,7 +10,7 @@ import {
   getWebhookEvent,
   serviceClient,
 } from "../helpers/db";
-import { completedEvent, newTransactionId, type PaddleEvent } from "../helpers/paddle";
+import { asStored, completedEvent, newTransactionId, type PaddleEvent } from "../helpers/paddle";
 
 // paddle-webhook end to end: the real Deno function, behind the local gateway,
 // against the real database. The unit suite (tests/logic/) pins the handler's
@@ -111,7 +111,8 @@ describe.skipIf(!FUNCTIONS_URL || !SECRET || !PRICE)("paddle-webhook over HTTP",
     expect(await res.json()).toMatchObject({ outcome: "failed" });
     const stored = await getWebhookEvent(svc, event.event_id);
     expect(stored).toMatchObject({ outcome: "failed", processed_at: null });
-    expect(stored!.payload).toEqual(event);
+    // Kept without the card details (review M5).
+    expect(stored!.payload).toEqual(asStored(event));
     expect(await accountPlan(svc, anonymous.userId)).toBe("free");
   });
 });
