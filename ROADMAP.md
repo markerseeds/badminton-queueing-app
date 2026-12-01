@@ -742,8 +742,9 @@ why). What shipped:
     through the same function.
 - **Sentry** on those functions, and the production build now deploys them after `db push`.
 - **`/pricing` sells Pro**: a localized price from Paddle.js, a server-created checkout, then a
-  ~30 s poll of `my_limits()` and a fallback "payment received, Pro is on its way". There are draft
-  **`/terms`, `/privacy` and `/refunds`** pages for Paddle's site review.
+  ~30 s poll of `my_limits()` and a fallback "payment received, Pro is on its way". The
+  **`/terms`, `/privacy` and `/refunds`** pages Paddle's site review reads were published with the
+  owner's details on 2026-12-01.
 
 **The rules that make a webhook safe** (each one tested):
 
@@ -1068,6 +1069,19 @@ Track choices here so the "why" isn't lost.
 
 ## Changelog
 
+- **2026-12-01** — **The legal pages are published** (review finding H1, the last code step before
+  applying for a live Paddle account). `app/lib/legal.ts` now holds the owner's confirmed details:
+  seller East Konbini, contact mark.see86@gmail.com, the laws of the Philippines, a 14-day refund
+  window. `draft` is false, so the "Draft for review" banner and the placeholder highlighting are
+  gone. The privacy policy was re-read against what the app keeps after the payments hardening:
+  - it now says "we never store your card details", rather than "never see or store", because
+    Paddle's notifications do carry partial card details, which are stripped before storage;
+  - it names the Google profile data sign-in brings (name and picture, which aren't used) and what
+    Sentry is sent (identifiers, not payloads or emails).
+
+  The terms state the refund window too, read from the same constant as the refund policy, and the
+  refund policy says that refunds add up. `tests/lib/legal.test.ts` fails if a placeholder or the
+  draft flag comes back.
 - **2026-11-30** — **Payments hardening, part 2: alerts and operations** (review M2, L5–L8, the
   ops items and the cleanups). Only `failed` events used to reach Sentry; now a person also hears
   about:

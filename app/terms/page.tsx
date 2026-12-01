@@ -1,21 +1,23 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Blank, LegalPage, LegalSection } from "../components/LegalPage";
+import { LegalPage, LegalSection, OwnerValue } from "../components/LegalPage";
 import { LEGAL } from "../lib/legal";
 
 export const metadata: Metadata = {
   title: "Terms of Service · Badminton Queue",
 };
 
-// A draft for the owner to review (see lib/legal.ts), not legal advice. The
-// merchant-of-record paragraph is Paddle's required wording, verbatim.
+// Not legal advice: written for Paddle's site review and published with the
+// owner's details (lib/legal.ts) on 2026-12-01. The merchant-of-record
+// paragraph is Paddle's required wording, verbatim.
 export default function TermsPage() {
   return (
     <LegalPage title="Terms of Service">
       <LegalSection title="Who we are">
         <p>
-          Badminton Queue is provided by <Blank>{LEGAL.sellerName}</Blank> (“we”,
-          “us”). You can reach us at <Blank>{LEGAL.contactEmail}</Blank>.
+          Badminton Queue is provided by <OwnerValue>{LEGAL.sellerName}</OwnerValue>{" "}
+          (“we”, “us”). You can reach us at{" "}
+          <OwnerValue>{LEGAL.contactEmail}</OwnerValue>.
         </p>
       </LegalSection>
 
@@ -56,11 +58,12 @@ export default function TermsPage() {
         </p>
         <p>
           Prices are shown in your local currency and include any sales tax or
-          VAT that applies where you live. Refunds are covered by our{" "}
+          VAT that applies where you live. You can ask for a full refund within{" "}
+          <OwnerValue>{LEGAL.refundDays}</OwnerValue> days of buying Pro, as our{" "}
           <Link href="/refunds" className="text-accent hover:underline">
             refund policy
-          </Link>
-          .
+          </Link>{" "}
+          describes.
         </p>
       </LegalSection>
 
@@ -87,7 +90,7 @@ export default function TermsPage() {
         <p>
           We may update these terms; we’ll change the date at the top when we
           do. These terms are governed by the laws of{" "}
-          <Blank>{LEGAL.country}</Blank>.
+          <OwnerValue>{LEGAL.country}</OwnerValue>.
         </p>
       </LegalSection>
     </LegalPage>
