@@ -2,13 +2,15 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { WarningIcon } from "./icons";
 import { SiteFooter } from "./SiteFooter";
-import { LEGAL } from "../lib/legal";
+import { formatLegalDate, LEGAL } from "../lib/legal";
 
 // Shared frame for /terms, /privacy and /refunds. Server-rendered on purpose:
 // Paddle's reviewers — and anyone with scripts off — read the HTML as sent.
 
-// A value only the owner can supply, highlighted so none slips through review.
-export function Blank({ children }: { children: ReactNode }) {
+// A value only the owner can supply (lib/legal.ts). Highlighted while the pages
+// are a draft, so none slips through review; plain text once they're published.
+export function OwnerValue({ children }: { children: ReactNode }) {
+  if (!LEGAL.draft) return <>{children}</>;
   return <mark className="rounded-sm bg-warn-soft px-1 text-warn">{children}</mark>;
 }
 
@@ -30,7 +32,8 @@ export function LegalPage({ title, children }: { title: string; children: ReactN
         <div>
           <h1 className="heading text-2xl">{title}</h1>
           <p className="muted mt-1">
-            Badminton Queue · Last updated <Blank>{LEGAL.lastUpdated}</Blank>
+            Badminton Queue · Last updated{" "}
+            <OwnerValue>{formatLegalDate(LEGAL.lastUpdated)}</OwnerValue>
           </p>
         </div>
 

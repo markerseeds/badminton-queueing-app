@@ -170,7 +170,7 @@ The function's logs in the Supabase dashboard say what failed. A 401 that isn't 
 
 ## Switching from the sandbox to live
 
-Go-live is blocked on the legal pages: Paddle reviews the terms, privacy and refund pages before it approves a live account. Fill in `app/lib/legal.ts`, set `draft: false`, and settle the privacy wording on card details. After 2026-11-30 nothing card-related is stored, but Paddle's webhook does still deliver the last four digits, expiry and cardholder name to the function.
+Paddle reviews the terms, privacy and refund pages before it approves a live account. They were published on 2026-12-01 with the owner's details from `app/lib/legal.ts`. If the business name on the Paddle account changes, change `sellerName` to match.
 
 In order:
 
