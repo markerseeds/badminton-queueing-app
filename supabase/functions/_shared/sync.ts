@@ -7,6 +7,7 @@
 // outage longer than Paddle's retries), and create-checkout runs it first, so a
 // buyer whose payment went through is never handed a second checkout.
 
+import { syncWarning, unrecordedRefundWarning } from "./alerts.ts";
 import { bearerToken, corsHeaders, json, type AuthUser } from "./http.ts";
 import { PaddleApiError } from "./paddleApi.ts";
 import { syncEventFor } from "./paddleEvents.ts";
@@ -88,7 +89,7 @@ export async function syncPendingPurchases(userId: string, deps: SyncDeps): Prom
       // like a sandbox purchase checked against the live API after the switch.
       // It wasn't paid here, so there is nothing to find and nothing to report.
       if (e instanceof PaddleApiError && e.status === 404) continue;
-      await deps.reporter.exception(e, { function: "sync-purchase", transaction_id: id });
+      await deps.reporter.exception(e, { transaction_id: id });
       if (deps.failClosed) {
         throw new IncompleteCheckError(`Couldn't check earlier transaction ${id} with Paddle`);
       }
@@ -101,7 +102,14 @@ export async function syncPendingPurchases(userId: string, deps: SyncDeps): Prom
       continue;
     }
     if (transaction.status === "paid") processing = true;
-    if (transaction.status !== "completed" || moneyReturned(transaction)) continue;
+    if (transaction.status !== "completed") continue;
+    if (moneyReturned(transaction)) {
+      // Paid and refunded while the purchase sat pending: the webhook recorded
+      // neither, which is worth knowing even though there is nothing to grant.
+      const warning = unrecordedRefundWarning(id, userId);
+      await deps.reporter.message("warning", warning.text, warning.tags);
+      continue;
+    }
 
     const result = await deps.applyEvent(syncEventFor(transaction), deps.priceId);
     if (result.outcome === "failed") {
@@ -109,7 +117,6 @@ export async function syncPendingPurchases(userId: string, deps: SyncDeps): Prom
         "error",
         `apply_paddle_event failed for a synced transaction: ${result.sqlstate ?? "?"} ${result.error ?? ""}`.trim(),
         {
-          function: "sync-purchase",
           event_id: result.event_id,
           transaction_id: id,
           sqlstate: result.sqlstate,
@@ -118,6 +125,11 @@ export async function syncPendingPurchases(userId: string, deps: SyncDeps): Prom
       if (deps.failClosed) {
         throw new IncompleteCheckError(`Couldn't apply earlier transaction ${id}`);
       }
+    } else {
+      // A second payment, or Pro arriving by this check rather than the
+      // webhook (review M2, L4; see alerts.ts).
+      const warning = syncWarning(result, id);
+      if (warning) await deps.reporter.message("warning", warning.text, warning.tags);
     }
   }
 
@@ -144,7 +156,7 @@ export async function handleSyncPurchase(req: Request, deps: SyncHandlerDeps): P
     const result = await deps.sync(user.id);
     return json({ plan: result.plan, processing: result.processing }, 200, corsHeaders);
   } catch (e) {
-    await deps.reporter.exception(e, { function: "sync-purchase", user_id: user.id });
+    await deps.reporter.exception(e, { user_id: user.id });
     return json(
       { error: "Couldn't check your purchase just now. Please try again.", code: "server_error" },
       500,

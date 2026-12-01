@@ -286,10 +286,7 @@ export async function getMyPurchase(): Promise<MyPurchase | null> {
     .filter((r) => r.status === "completed" && r.completed_at)
     .map((r) => r.completed_at as string)
     .sort();
-  return {
-    proSince: completed[0] ?? null,
-    hasPending: rows.some((r) => r.status === "pending"),
-  };
+  return { proSince: completed[0] ?? null };
 }
 
 // Rooms owned by the signed-in user. RLS lets anyone SELECT any session (a

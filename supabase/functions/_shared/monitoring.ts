@@ -105,8 +105,12 @@ export function createReporter(
     if (!monitoring.enabled) return;
     try {
       sentry.withScope((scope) => {
+        // The reporter's own function name, always: a call site that passed
+        // one used to override it, filing create-checkout's errors under
+        // sync-purchase (review L6).
         scope.setTag("function", functionName);
         for (const [key, value] of Object.entries(tags)) {
+          if (key === "function") continue;
           if (value !== null && value !== undefined) scope.setTag(key, String(value));
         }
         if (level) scope.setLevel(level);

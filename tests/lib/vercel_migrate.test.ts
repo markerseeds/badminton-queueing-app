@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   deploySteps,
   run,
+  smokeTest,
   SUPABASE_CLI,
+  webhookUrl,
 } from "../../scripts/vercel-migrate.mjs";
 
 // The production build step that ships the database and the Edge Functions
@@ -77,46 +79,160 @@ describe("deploySteps", () => {
   });
 });
 
+const answers = { ok: true } as const;
+
 describe("run", () => {
-  it("runs every step and succeeds", () => {
+  it("runs every step, checks the webhook, and succeeds", async () => {
     const ran: string[][] = [];
-    const code = run(PRODUCTION, (args) => {
-      ran.push(args);
-    }, () => {});
+    let checked = 0;
+    const code = await run(
+      PRODUCTION,
+      (args) => {
+        ran.push(args);
+      },
+      () => {},
+      async () => {
+        checked++;
+        return answers;
+      },
+    );
     expect(code).toBe(0);
     expect(ran).toHaveLength(2);
+    expect(checked).toBe(1);
   });
 
-  it("stops at the first failing step and fails the build", () => {
+  it("stops at the first failing step and fails the build", async () => {
     const ran: string[][] = [];
-    const code = run(
+    let checked = 0;
+    const code = await run(
       PRODUCTION,
       (args) => {
         ran.push(args);
         throw new Error("db push failed");
       },
       () => {},
+      async () => {
+        checked++;
+        return answers;
+      },
     );
     expect(code).toBe(1);
     // Functions never deploy against a database whose migration didn't apply.
     expect(ran).toHaveLength(1);
+    expect(checked).toBe(0);
   });
 
-  it("fails without running anything when misconfigured", () => {
+  // Review L5. On 2026-11-30 every request to all three functions answered
+  // 500 WORKER_ERROR, a junk POST included — and the deploy had succeeded, so
+  // the build noticed nothing.
+  it("fails the build when the deployed webhook doesn't answer", async () => {
+    const code = await run(
+      PRODUCTION,
+      () => {},
+      () => {},
+      async () => ({ ok: false, detail: "HTTP 500" }),
+    );
+    expect(code).toBe(1);
+  });
+
+  it("fails without running anything when misconfigured", async () => {
     const ran: string[][] = [];
-    const code = run({ ...PRODUCTION, SUPABASE_PROJECT_REF: undefined }, (args) => {
+    const code = await run({ ...PRODUCTION, SUPABASE_PROJECT_REF: undefined }, (args) => {
       ran.push(args);
-    }, () => {});
+    }, () => {}, async () => answers);
     expect(code).toBe(1);
     expect(ran).toEqual([]);
   });
 
-  it("succeeds without running anything outside production", () => {
+  it("succeeds without running anything outside production", async () => {
     const ran: string[][] = [];
-    const code = run({ VERCEL_ENV: "preview" }, (args) => {
+    let checked = 0;
+    const code = await run({ VERCEL_ENV: "preview" }, (args) => {
       ran.push(args);
-    }, () => {});
+    }, () => {}, async () => {
+      checked++;
+      return answers;
+    });
     expect(code).toBe(0);
     expect(ran).toEqual([]);
+    expect(checked).toBe(0);
+  });
+});
+
+// An unsigned POST is the one request that proves the webhook is alive without
+// touching any data: the handler must boot, read its secret and refuse it with
+// 401. Anything else — 500 WORKER_ERROR, 503 BOOT_ERROR, 500 misconfigured, no
+// answer — is a webhook that would refuse every real Paddle event.
+describe("smokeTest", () => {
+  // A 401 answers with the handler's own body, as paddle-webhook does.
+  function fakeFetch(answersInOrder: (number | Error | Response)[]) {
+    const calls: { url: string; init: RequestInit | undefined }[] = [];
+    const fetch = async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(url), init });
+      const next = answersInOrder[Math.min(calls.length - 1, answersInOrder.length - 1)];
+      if (next instanceof Error) throw next;
+      if (next instanceof Response) return next;
+      const body = next === 401 ? { error: "invalid signature" } : {};
+      return new Response(JSON.stringify(body), { status: next });
+    };
+    return { fetch: fetch as typeof globalThis.fetch, calls };
+  }
+  const noSleep = async () => {};
+
+  it("posts an unsigned request to the project's webhook and passes on a 401", async () => {
+    const f = fakeFetch([401]);
+
+    const result = await smokeTest(PRODUCTION, { fetch: f.fetch, sleep: noSleep, log: () => {} });
+
+    expect(result).toEqual({ ok: true });
+    expect(f.calls).toHaveLength(1);
+    expect(f.calls[0].url).toBe("https://abcdefghijklmnopqrst.supabase.co/functions/v1/paddle-webhook");
+    expect(f.calls[0].init?.method).toBe("POST");
+    expect(new Headers(f.calls[0].init?.headers).has("paddle-signature")).toBe(false);
+  });
+
+  // A new version can take a few seconds to serve, and a cold start can fail
+  // once; a webhook that is really broken fails every time.
+  it("tries again before giving up", async () => {
+    const f = fakeFetch([503, new Error("fetch failed"), 401]);
+
+    expect(await smokeTest(PRODUCTION, { fetch: f.fetch, sleep: noSleep, log: () => {} })).toEqual({ ok: true });
+    expect(f.calls).toHaveLength(3);
+  });
+
+  it("fails with what the webhook last answered", async () => {
+    const f = fakeFetch([500]);
+
+    const result = await smokeTest(PRODUCTION, { fetch: f.fetch, sleep: noSleep, log: () => {} });
+
+    expect(result).toEqual({ ok: false, detail: "HTTP 500" });
+    expect(f.calls.length).toBeGreaterThan(1);
+  });
+
+  // The gateway refuses with 401 too, when a function verifies JWTs. If the
+  // webhook's verify_jwt = false were ever lost, that 401 would look like a
+  // pass while every Paddle delivery — which carries no JWT — was refused.
+  it("doesn't take the gateway's 401 for the webhook's", async () => {
+    const gateway = () =>
+      new Response(JSON.stringify({ code: 401, message: "Missing authorization header" }), { status: 401 });
+    const f = fakeFetch([gateway()]);
+    let n = 0;
+    const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      n++;
+      await f.fetch(url, init);
+      return gateway();
+    }) as typeof globalThis.fetch;
+
+    const result = await smokeTest(PRODUCTION, { fetch, sleep: noSleep, log: () => {} });
+
+    expect(result.ok).toBe(false);
+    expect(result.detail).toMatch(/401/);
+    expect(n).toBeGreaterThan(1);
+  });
+
+  it("names the hosted project's functions URL", () => {
+    expect(webhookUrl("abcdefghijklmnopqrst")).toBe(
+      "https://abcdefghijklmnopqrst.supabase.co/functions/v1/paddle-webhook",
+    );
   });
 });

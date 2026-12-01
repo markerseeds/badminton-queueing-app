@@ -89,9 +89,6 @@ export type MyPurchase = {
   // When the account's first completed purchase completed — "You have Pro since
   // …". Null until one has.
   proSince: string | null;
-  // A checkout was started and Paddle hasn't reported back on it yet: exactly
-  // what Verify purchase goes looking for.
-  hasPending: boolean;
 };
 
 // A row in the "My rooms" list — enough to identify a room without loading it.

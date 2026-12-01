@@ -47,41 +47,39 @@ describe("parsePaddleEvent", () => {
       userId: null,
       priceMatches: false,
       occurredAt: "2026-11-24T09:10:08.650443Z",
-      adjustment: { action: "refund", type: "full", status: "approved" },
+      adjustment: { action: "refund", status: "approved" },
     });
   });
 
   it("reads the other adjustment shapes the webhook subscribes to", () => {
     expect(
       parsePaddleEvent(loadFixture("adjustment.created.refund-pending"), TEST_PRICE_ID)?.adjustment,
-    ).toEqual({ action: "refund", type: "full", status: "pending_approval" });
+    ).toEqual({ action: "refund", status: "pending_approval" });
     expect(
       parsePaddleEvent(loadFixture("adjustment.updated.refund-partial-approved"), TEST_PRICE_ID)
         ?.adjustment,
-    ).toEqual({ action: "refund", type: "partial", status: "approved" });
+    ).toEqual({ action: "refund", status: "approved" });
     expect(
       parsePaddleEvent(loadFixture("adjustment.created.chargeback"), TEST_PRICE_ID)?.adjustment,
-    ).toEqual({ action: "chargeback", type: "full", status: "approved" });
+    ).toEqual({ action: "chargeback", status: "approved" });
     expect(
       parsePaddleEvent(loadFixture("adjustment.created.chargeback-warning"), TEST_PRICE_ID)
         ?.adjustment,
-    ).toEqual({ action: "chargeback_warning", type: "full", status: "approved" });
+    ).toEqual({ action: "chargeback_warning", status: "approved" });
     expect(
       parsePaddleEvent(loadFixture("adjustment.created.chargeback-reverse"), TEST_PRICE_ID)
         ?.adjustment,
-    ).toEqual({ action: "chargeback_reverse", type: "full", status: "approved" });
+    ).toEqual({ action: "chargeback_reverse", status: "approved" });
   });
 
-  // The same fallback apply_paddle_event uses, so a tag can't disagree with
-  // what the database decided.
-  it("derives an adjustment's type from its items when the field is absent", () => {
-    const full = loadFixture("adjustment.updated.refund-approved");
-    delete (full.data as Record<string, unknown>).type;
-    expect(parsePaddleEvent(full, TEST_PRICE_ID)?.adjustment?.type).toBe("full");
-
-    const partial = loadFixture("adjustment.updated.refund-partial-approved");
-    delete (partial.data as Record<string, unknown>).type;
-    expect(parsePaddleEvent(partial, TEST_PRICE_ID)?.adjustment?.type).toBe("partial");
+  // Review L8. A parsed `type` claimed to mirror the database's fallback and
+  // stopped doing so when fullness moved to the money — for the dashboard
+  // refund it said "partial" while the database revoked Pro. Whether an
+  // adjustment is full is the database's to say (purchase_status in its
+  // result), so the label isn't offered here to be tagged by mistake.
+  it("doesn't offer Paddle's type label, which the money overrules", () => {
+    const parsed = parsePaddleEvent(loadFixture("adjustment.updated.refund-dashboard-full"), TEST_PRICE_ID);
+    expect(parsed?.adjustment).toEqual({ action: "refund", status: "approved" });
   });
 
   it("passes other event types through as 'other'", () => {

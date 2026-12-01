@@ -76,13 +76,12 @@ export async function handleCreateCheckout(req: Request, deps: CheckoutDeps): Pr
   }
 
   if (!deps.priceId) {
-    await deps.reporter.message("error", "create-checkout is missing PADDLE_PRICE_ID", {
-      function: "create-checkout",
-    });
+    await deps.reporter.message("error", "create-checkout is missing PADDLE_PRICE_ID");
     return refuse(500, "misconfigured", "Checkout isn't set up yet. Please try again later.");
   }
 
-  const tags = { function: "create-checkout", user_id: user.id };
+  // No `function` tag: the reporter adds its own function's name (review L6).
+  const tags = { user_id: user.id };
 
   // One unlock per account. The cheap check first…
   try {
