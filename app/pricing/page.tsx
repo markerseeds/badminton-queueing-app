@@ -286,7 +286,9 @@ export default function PricingPage() {
           />
         </div>
 
-        {canVerify && (
+        {/* Not while the "on its way" banner shows: it carries its own Verify
+            button, and two would both fire. */}
+        {canVerify && purchase.status !== "delayed" && (
           <p className="tiny text-center">
             Already paid on another device, or still waiting for Pro?{" "}
             <button

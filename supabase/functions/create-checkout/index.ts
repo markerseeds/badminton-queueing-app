@@ -7,32 +7,21 @@
 
 import { handleCreateCheckout } from "../_shared/checkout.ts";
 import { corsHeaders, json } from "../_shared/http.ts";
-import { createPaddleApi, paddleConfigFrom, type PaddleApi } from "../_shared/paddleApi.ts";
 import {
   accountPlanWith,
   adminClient,
-  applyEventWith,
   claimCheckoutWith,
   env,
   getUserWith,
   insertPendingWith,
-  listPendingWith,
+  paddle,
   releaseCheckoutWith,
+  syncDepsWith,
 } from "../_shared/runtime.ts";
 import { sentryReporter } from "../_shared/sentry.ts";
 import { syncPendingPurchases } from "../_shared/sync.ts";
 
 const reporter = sentryReporter("create-checkout");
-
-// Built when first needed, not at boot: a bad PADDLE_ENV/PADDLE_API_KEY then
-// fails one request with a reported error instead of failing the preflight.
-let paddleApi: PaddleApi | null = null;
-function paddle(): PaddleApi {
-  paddleApi ??= createPaddleApi(
-    paddleConfigFrom({ PADDLE_ENV: env("PADDLE_ENV"), PADDLE_API_KEY: env("PADDLE_API_KEY") }),
-  );
-  return paddleApi;
-}
 
 Deno.serve(async (req) => {
   try {
@@ -46,18 +35,11 @@ Deno.serve(async (req) => {
       accountPlan: accountPlanWith(db),
       claimCheckout: claimCheckoutWith(db),
       releaseCheckout: releaseCheckoutWith(db),
+      // A new checkout is about to open, so an earlier payment that can't be
+      // confirmed must stop it: fail closed (review L3). The handler refuses
+      // before this runs when no price is configured.
       reconcile: (userId) =>
-        syncPendingPurchases(userId, {
-          priceId: priceId ?? "",
-          listPending: listPendingWith(db),
-          getTransaction: (id) => paddle().getTransaction(id),
-          applyEvent: applyEventWith(db),
-          accountPlan: accountPlanWith(db),
-          reporter,
-          // A new checkout is about to open: an earlier payment that can't be
-          // confirmed must stop it (review L3).
-          failClosed: true,
-        }),
+        syncPendingPurchases(userId, syncDepsWith(db, priceId ?? "", reporter, true)),
       cancelTransaction: (id) => paddle().cancelTransaction(id),
       findOrCreateCustomer: (email) => paddle().findOrCreateCustomer(email),
       createTransaction: (input) => paddle().createTransaction(input),

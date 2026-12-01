@@ -5,6 +5,9 @@
 
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.110.0";
 import { authUserFrom, type AuthUser } from "./http.ts";
+import { createPaddleApi, paddleConfigFrom, type PaddleApi } from "./paddleApi.ts";
+import type { Reporter } from "./report.ts";
+import type { SyncDeps } from "./sync.ts";
 import type { ApplyResult } from "./webhook.ts";
 
 // Unset and empty mean the same thing: `supabase secrets set X=` leaves X empty.
@@ -43,6 +46,37 @@ export function adminClient(): SupabaseClient {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
   return admin;
+}
+
+let paddleApi: PaddleApi | null = null;
+
+// Built when first needed, not at boot: a bad PADDLE_ENV/PADDLE_API_KEY then
+// fails one request with a reported error instead of failing the preflight.
+export function paddle(): PaddleApi {
+  paddleApi ??= createPaddleApi(
+    paddleConfigFrom({ PADDLE_ENV: env("PADDLE_ENV"), PADDLE_API_KEY: env("PADDLE_API_KEY") }),
+  );
+  return paddleApi;
+}
+
+// The check of a caller's pending purchases with Paddle (sync.ts), wired to the
+// database and Paddle — the same for "Verify purchase" and for create-checkout,
+// which fails closed.
+export function syncDepsWith(
+  db: SupabaseClient,
+  priceId: string,
+  reporter: Reporter,
+  failClosed = false,
+): SyncDeps {
+  return {
+    priceId,
+    listPending: listPendingWith(db),
+    getTransaction: (id) => paddle().getTransaction(id),
+    applyEvent: applyEventWith(db),
+    accountPlan: accountPlanWith(db),
+    reporter,
+    failClosed,
+  };
 }
 
 export function applyEventWith(db: SupabaseClient) {

@@ -103,10 +103,11 @@ export function usePurchase() {
         syncPurchase,
         onStage: setStatus,
       });
-      if (outcome === "pro" || outcome === "delayed") await refresh().catch(() => {});
       // "signing-in" usually means the browser is already on its way to
       // Google — but not if the sign-in was refused, so it lands on idle too.
-      setStatus(statusAfter(outcome));
+      const next = statusAfter(outcome);
+      if (next !== "idle") await refresh().catch(() => {});
+      setStatus(next);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't start checkout. Please try again.");
       setStatus("idle");
