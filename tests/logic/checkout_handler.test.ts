@@ -5,7 +5,7 @@ import {
   type CheckoutUser,
 } from "../../supabase/functions/_shared/checkout.ts";
 import { IncompleteCheckError, type SyncResult } from "../../supabase/functions/_shared/sync.ts";
-import type { Reporter } from "../../supabase/functions/_shared/report.ts";
+import type { Reporter, ReportTags } from "../../supabase/functions/_shared/report.ts";
 import { PaddleApiError } from "../../supabase/functions/_shared/paddleApi.ts";
 
 // create-checkout, with every dependency a recorder. The server — not the
@@ -35,13 +35,17 @@ function request(opts: { token?: string | null; method?: string } = {}) {
 function setup(overrides: Partial<CheckoutDeps> = {}, user: CheckoutUser | null = REAL) {
   const calls: string[] = [];
   const pending: unknown[] = [];
-  const reports: { level: string; text: string }[] = [];
+  const reports: { level: string; text: string; tags: ReportTags }[] = [];
   const reporter: Reporter = {
-    async exception(error) {
-      reports.push({ level: "exception", text: error instanceof Error ? error.message : String(error) });
+    async exception(error, tags = {}) {
+      reports.push({
+        level: "exception",
+        text: error instanceof Error ? error.message : String(error),
+        tags,
+      });
     },
-    async message(level, text) {
-      reports.push({ level, text });
+    async message(level, text, tags = {}) {
+      reports.push({ level, text, tags });
     },
   };
   const deps: CheckoutDeps = {
@@ -405,5 +409,22 @@ describe("handleCreateCheckout", () => {
     expect(res.status).toBe(500);
     expect(await res.json()).toMatchObject({ code: "misconfigured" });
     expect(t.reports[0]).toMatchObject({ level: "error" });
+  });
+
+  // Review L6: the reporter tags every report with its own function's name.
+  it("leaves the function tag to the reporter", async () => {
+    for (const overrides of [
+      { priceId: undefined },
+      {
+        insertPending: async () => {
+          throw new Error("insert failed");
+        },
+      },
+    ] as Partial<CheckoutDeps>[]) {
+      const t = setup(overrides);
+      await handleCreateCheckout(request(), t.deps);
+      expect(t.reports).toHaveLength(1);
+      expect(t.reports[0].tags).not.toHaveProperty("function");
+    }
   });
 });

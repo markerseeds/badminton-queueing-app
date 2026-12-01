@@ -8,7 +8,7 @@ import {
 import { syncEventFor } from "../../supabase/functions/_shared/paddleEvents.ts";
 import { PaddleApiError } from "../../supabase/functions/_shared/paddleApi.ts";
 import type { ApplyResult } from "../../supabase/functions/_shared/webhook.ts";
-import type { Reporter } from "../../supabase/functions/_shared/report.ts";
+import type { Reporter, ReportTags } from "../../supabase/functions/_shared/report.ts";
 import { loadFixture } from "../helpers/paddle";
 
 // "Verify purchase": for each of the caller's pending purchases, ask Paddle
@@ -32,13 +32,17 @@ function transaction(id: string, status: string, edit?: (tx: Tx) => void) {
 
 function setup(statuses: Record<string, string | Error | Tx>, overrides: Partial<SyncDeps> = {}) {
   const applied: unknown[] = [];
-  const reports: { level: string; text: string }[] = [];
+  const reports: { level: string; text: string; tags: ReportTags }[] = [];
   const reporter: Reporter = {
-    async exception(error) {
-      reports.push({ level: "exception", text: error instanceof Error ? error.message : String(error) });
+    async exception(error, tags = {}) {
+      reports.push({
+        level: "exception",
+        text: error instanceof Error ? error.message : String(error),
+        tags,
+      });
     },
-    async message(level, text) {
-      reports.push({ level, text });
+    async message(level, text, tags = {}) {
+      reports.push({ level, text, tags });
     },
   };
   let plan: "free" | "pro" = "free";
@@ -51,10 +55,20 @@ function setup(statuses: Record<string, string | Error | Tx>, overrides: Partial
       if (s instanceof Error) throw s;
       return typeof s === "string" ? transaction(id, s) : s;
     },
+    // What the database says the first time a webhook never came: applied,
+    // and the plan moved.
     applyEvent: async (event): Promise<ApplyResult> => {
       applied.push(event);
       plan = "pro";
-      return { outcome: "applied", event_id: (event as { event_id: string }).event_id, plan: "pro" };
+      return {
+        outcome: "applied",
+        event_id: (event as { event_id: string }).event_id,
+        transaction_id: (event as { data: { id: string } }).data.id,
+        user_id: USER,
+        plan: "pro",
+        plan_changed: true,
+        purchase_status: "completed",
+      };
     },
     accountPlan: async () => plan,
     ...overrides,
@@ -150,7 +164,7 @@ describe("syncPendingPurchases", () => {
 
     expect(result).toMatchObject({ plan: "pro" });
     expect(t.applied).toHaveLength(1);
-    expect(t.reports).toEqual([{ level: "exception", text: "Paddle timed out" }]);
+    expect(t.reports[0]).toMatchObject({ level: "exception", text: "Paddle timed out" });
   });
 
   it("reports a completed transaction the database refused", async () => {
@@ -185,7 +199,92 @@ describe("syncPendingPurchases", () => {
     const result = await syncPendingPurchases(USER, t.deps);
 
     expect(result.plan).toBe("pro");
-    expect(t.reports).toEqual([]);
+    expect(t.reports.filter((r) => r.level !== "warning")).toEqual([]);
+  });
+
+  // Review M2. Normally the webhook gets there first. A completion applied
+  // here instead means the webhook was late — or isn't arriving at all, in
+  // which case no refund or chargeback will ever be seen either, and nothing
+  // else would say so: purchases would all look fine.
+  describe("warnings", () => {
+    it("warns when a payment check, not the webhook, turns Pro on", async () => {
+      const t = setup({ txn_paid: "completed" });
+
+      await syncPendingPurchases(USER, t.deps);
+
+      expect(t.reports).toHaveLength(1);
+      expect(t.reports[0]).toMatchObject({
+        level: "warning",
+        tags: { transaction_id: "txn_paid", user_id: USER },
+      });
+      expect(t.reports[0].text).toMatch(/not the webhook/);
+    });
+
+    // The webhook landed between the listing and the apply: the database
+    // already had it, so the plan didn't move here.
+    it("stays quiet when the webhook got there first", async () => {
+      for (const result of [
+        { outcome: "applied", plan: "pro", plan_changed: false },
+        { outcome: "stale", reason: "older_event" },
+        { outcome: "duplicate" },
+      ] as ApplyResult[]) {
+        const t = setup({ txn_paid: "completed" }, { applyEvent: async () => result });
+        await syncPendingPurchases(USER, t.deps);
+        expect(t.reports, result.outcome).toEqual([]);
+      }
+    });
+
+    // Review L4: a second payment can be applied here first, as easily as by
+    // the webhook.
+    it("warns about a second payment on an account that already had Pro", async () => {
+      const t = setup(
+        { txn_second: "completed" },
+        {
+          applyEvent: async () => ({
+            outcome: "applied",
+            transaction_id: "txn_second",
+            user_id: USER,
+            plan: "pro",
+            plan_changed: false,
+            already_pro: true,
+          }),
+        },
+      );
+
+      await syncPendingPurchases(USER, t.deps);
+
+      expect(t.reports).toHaveLength(1);
+      expect(t.reports[0]).toMatchObject({ level: "warning", tags: { transaction_id: "txn_second" } });
+      expect(t.reports[0].text).toMatch(/already had Pro/);
+    });
+
+    // Paid and refunded, and the purchase is still pending: neither event
+    // ever reached the webhook.
+    it("warns when a pending purchase turns out paid and refunded", async () => {
+      const refunded = transaction("txn_refunded", "completed", (tx) => {
+        const details = tx.details as { adjusted_totals: Record<string, string> };
+        details.adjusted_totals = { ...details.adjusted_totals, total: "0", grand_total: "0" };
+      });
+      const t = setup({ txn_refunded: refunded });
+
+      await syncPendingPurchases(USER, t.deps);
+
+      expect(t.applied).toEqual([]);
+      expect(t.reports).toHaveLength(1);
+      expect(t.reports[0]).toMatchObject({ level: "warning", tags: { transaction_id: "txn_refunded" } });
+      expect(t.reports[0].text).toMatch(/webhook/);
+    });
+  });
+
+  // Review L6: these reports used to carry function=sync-purchase even when
+  // create-checkout ran the check, overriding the reporter's own tag.
+  it("leaves the function tag to the reporter", async () => {
+    const t = setup({ txn_broken: new Error("Paddle timed out"), txn_paid: "completed" });
+
+    await syncPendingPurchases(USER, t.deps);
+
+    expect(t.reports.length).toBeGreaterThan(0);
+    for (const report of t.reports) expect(report.tags).not.toHaveProperty("function");
   });
 
   // Review L3. When create-checkout asks, an earlier payment it couldn't

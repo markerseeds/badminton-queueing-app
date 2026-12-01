@@ -7,6 +7,7 @@
 // harmless (apply_paddle_event dedupes on the event id), so the rule is simple:
 // answer 200 only for outcomes a retry could not improve on.
 
+import { webhookWarning } from "./alerts.ts";
 import { json } from "./http.ts";
 import { parsePaddleEvent } from "./paddleEvents.ts";
 import { verifyPaddleSignature } from "./paddleSignature.ts";
@@ -55,9 +56,7 @@ export async function handlePaddleWebhook(req: Request, deps: WebhookDeps): Prom
   // events coming until the secret is set.
   if (!deps.secret || !deps.priceId) {
     const missing = !deps.secret ? "PADDLE_WEBHOOK_SECRET" : "PADDLE_PRICE_ID";
-    await deps.reporter.message("error", `paddle-webhook is missing ${missing}`, {
-      function: "paddle-webhook",
-    });
+    await deps.reporter.message("error", `paddle-webhook is missing ${missing}`);
     return json({ error: "misconfigured" }, 500);
   }
 
@@ -74,13 +73,17 @@ export async function handlePaddleWebhook(req: Request, deps: WebhookDeps): Prom
   if (!check.ok) {
     // A well-formed Paddle header with the wrong HMAC almost always means this
     // destination's secret is wrong — and then every real purchase is being
-    // refused — so that one is an error. No header, or an old timestamp, is
-    // what a scanner sends: worth seeing, not worth waking anyone for.
-    await deps.reporter.message(
-      check.reason === "mismatch" ? "error" : "warning",
-      `Paddle webhook signature rejected (${check.reason})`,
-      { function: "paddle-webhook", reason: check.reason },
-    );
+    // refused — so that one reaches Sentry, as an error. No header, or an old
+    // timestamp, is what a scanner sends (and the deploy's smoke test): the
+    // URL is public, so those go to the function log only, where they can't
+    // use up the Sentry quota and bury a real alert (review L7).
+    if (check.reason === "mismatch") {
+      await deps.reporter.message("error", "Paddle webhook signature rejected (mismatch)", {
+        reason: check.reason,
+      });
+    } else {
+      log(`paddle-webhook signature rejected (${check.reason})`);
+    }
     return json({ error: "invalid signature" }, 401);
   }
 
@@ -94,14 +97,13 @@ export async function handlePaddleWebhook(req: Request, deps: WebhookDeps): Prom
   if (!event) {
     // Signed, so it came from Paddle, but it isn't an event. A retry would
     // only send the same bytes again.
-    await deps.reporter.message("error", "Signed Paddle webhook body is not an event", {
-      function: "paddle-webhook",
-    });
+    await deps.reporter.message("error", "Signed Paddle webhook body is not an event");
     return json({ error: "not a Paddle event" }, 400);
   }
 
+  // No `function` tag here or anywhere else: the reporter adds its own
+  // function's name (review L6).
   const tags = {
-    function: "paddle-webhook",
     event_id: event.eventId,
     event_type: event.eventType,
     transaction_id: event.transactionId,
@@ -134,6 +136,12 @@ export async function handlePaddleWebhook(req: Request, deps: WebhookDeps): Prom
     // where it saves a trip to the logs.
     return json({ outcome: "failed", error: result.error ?? null }, 500);
   }
+
+  // Done as far as Paddle is concerned, but maybe not as far as a person is:
+  // an approved refund that came back ignored, stale or partial, or a second
+  // payment (see alerts.ts).
+  const warning = webhookWarning(event, result);
+  if (warning) await deps.reporter.message("warning", warning.text, { ...tags, ...warning.tags });
 
   return json({ outcome: result.outcome }, 200);
 }

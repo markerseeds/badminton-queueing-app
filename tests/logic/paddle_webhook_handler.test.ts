@@ -127,18 +127,22 @@ describe("handlePaddleWebhook", () => {
     expect(t.reports[0]).toMatchObject({ kind: "message", level: "error", tags: { reason: "mismatch" } });
   });
 
-  // A missing or stale header is what a scanner sends; worth seeing, not worth
-  // paging anyone about.
-  it("refuses an unsigned or stale request with 401, as a warning", async () => {
+  // The URL is public, and a missing or stale header is what a scanner sends —
+  // and what the deploy's smoke test sends. Logged, never sent to Sentry, where
+  // a scanner could use up the free plan's quota and bury a real alert
+  // (review L7).
+  it("refuses an unsigned or stale request with 401, in the log only", async () => {
     const unsigned = new Request("http://localhost/functions/v1/paddle-webhook", { method: "POST", body });
     const stale = signedRequest(body, { ts: Math.floor(NOW / 1000) - 3600 });
 
     for (const [req, reason] of [[unsigned, "malformed"], [stale, "stale"]] as const) {
+      const lines: string[] = [];
       const t = deps(async () => ({ outcome: "applied", event_id: "x" }));
-      const res = await handlePaddleWebhook(req, t.deps);
+      const res = await handlePaddleWebhook(req, { ...t.deps, log: (line) => void lines.push(line) });
       expect(res.status).toBe(401);
       expect(t.applied).toEqual([]);
-      expect(t.reports[0]).toMatchObject({ level: "warning", tags: { reason } });
+      expect(t.reports, reason).toEqual([]);
+      expect(lines.join("\n")).toMatch(new RegExp(`signature rejected \\(${reason}\\)`));
     }
   });
 
@@ -169,6 +173,24 @@ describe("handlePaddleWebhook", () => {
     }
   });
 
+  // Review L6. The reporter tags every report with its own function's name; a
+  // call site that tags one itself overrides it — which is how create-checkout's
+  // errors came to be filed under sync-purchase.
+  it("leaves the function tag to the reporter", async () => {
+    const cases: [Request, (event: unknown, priceId: string) => Promise<ApplyResult>][] = [
+      [signedRequest(body), async () => ({ outcome: "failed", event_id: "x", sqlstate: "P0002" })],
+      [signedRequest(body), async () => Promise.reject(new Error("connection refused"))],
+      [signedRequest(body, { secret: "pdl_ntfset_wrong" }), async () => ({ outcome: "applied" })],
+      [signedRequest("{}"), async () => ({ outcome: "applied" })],
+    ];
+    for (const [req, apply] of cases) {
+      const t = deps(apply);
+      await handlePaddleWebhook(req, t.deps);
+      expect(t.reports).toHaveLength(1);
+      expect(t.reports[0].tags).not.toHaveProperty("function");
+    }
+  });
+
   it("refuses anything but POST", async () => {
     const t = deps(async () => ({ outcome: "applied", event_id: "x" }));
     const res = await handlePaddleWebhook(signedRequest(body, { method: "GET" }), t.deps);
@@ -186,5 +208,135 @@ describe("handlePaddleWebhook", () => {
       expect(t.applied).toEqual([]);
       expect(t.reports[0]).toMatchObject({ level: "error" });
     }
+  });
+});
+
+// Outcomes that answer 200 — nothing for Paddle to retry — but that a person
+// should still hear about. The 2026-11-30 dashboard refund was ignored without
+// a sound for exactly this reason: only `failed` ever reached Sentry.
+describe("handlePaddleWebhook — warnings for what a 200 hides", () => {
+  const refund = loadFixture("adjustment.updated.refund-approved");
+  const refundBody = JSON.stringify(refund);
+
+  it("warns when an approved refund of one of our purchases comes back ignored or stale", async () => {
+    for (const [outcome, reason] of [
+      ["ignored", "something_unforeseen"],
+      ["stale", "older_dispute"],
+    ] as const) {
+      const t = deps(async () => ({
+        outcome,
+        reason,
+        event_id: refund.event_id,
+        transaction_id: "txn_ours",
+        user_id: "u-1",
+        purchase_status: "completed",
+      }));
+
+      const res = await handlePaddleWebhook(signedRequest(refundBody), t.deps);
+
+      expect(res.status).toBe(200);
+      expect(t.reports, outcome).toHaveLength(1);
+      expect(t.reports[0]).toMatchObject({
+        kind: "message",
+        level: "warning",
+        tags: {
+          event_id: refund.event_id,
+          event_type: "adjustment.updated",
+          transaction_id: "txn_ours",
+          user_id: "u-1",
+          action: "refund",
+          reason,
+        },
+      });
+    }
+  });
+
+  // Refunds add up, so a partial one is recorded and Pro stays — the policy.
+  // But it is also exactly what a misjudged full refund looks like, so the
+  // owner hears about each one.
+  it("warns when an approved refund leaves Pro on", async () => {
+    const t = deps(async () => ({
+      outcome: "applied",
+      event_id: refund.event_id,
+      transaction_id: "txn_ours",
+      purchase_status: "completed",
+      plan: "pro",
+      plan_changed: false,
+    }));
+
+    await handlePaddleWebhook(signedRequest(refundBody), t.deps);
+
+    expect(t.reports).toHaveLength(1);
+    expect(t.reports[0]).toMatchObject({
+      level: "warning",
+      tags: { purchase_status: "completed", action: "refund" },
+    });
+    expect(t.reports[0].text).toMatch(/left Pro on/);
+  });
+
+  it("stays quiet about a refund that did its job, a copy already counted, or another product's", async () => {
+    const quiet: Partial<ApplyResult>[] = [
+      { outcome: "applied", purchase_status: "refunded", plan: "free", plan_changed: true },
+      { outcome: "ignored", reason: "already_recorded", purchase_status: "completed" },
+      { outcome: "ignored", reason: "not_ours", purchase_status: null },
+    ];
+    for (const result of quiet) {
+      const t = deps(async () => ({ outcome: "applied", event_id: refund.event_id, ...result }));
+      await handlePaddleWebhook(signedRequest(refundBody), t.deps);
+      expect(t.reports, JSON.stringify(result)).toEqual([]);
+    }
+  });
+
+  it("stays quiet about a refund still waiting for approval", async () => {
+    const pending = loadFixture("adjustment.created.refund-pending");
+    const t = deps(async () => ({ outcome: "ignored", reason: "not_approved", event_id: pending.event_id }));
+
+    await handlePaddleWebhook(signedRequest(JSON.stringify(pending)), t.deps);
+
+    expect(t.reports).toEqual([]);
+  });
+
+  // A won dispute handing Pro back is the expected path; a stale one is not.
+  it("warns about a chargeback reversal only when it comes back stale", async () => {
+    const reverse = loadFixture("adjustment.created.chargeback-reverse");
+    const reverseBody = JSON.stringify(reverse);
+
+    const restored = deps(async () => ({ outcome: "applied", event_id: reverse.event_id, purchase_status: "completed" }));
+    await handlePaddleWebhook(signedRequest(reverseBody), restored.deps);
+    expect(restored.reports).toEqual([]);
+
+    const late = deps(async () => ({
+      outcome: "stale",
+      reason: "older_dispute",
+      event_id: reverse.event_id,
+      purchase_status: "chargeback",
+    }));
+    await handlePaddleWebhook(signedRequest(reverseBody), late.deps);
+    expect(late.reports[0]).toMatchObject({ level: "warning", tags: { action: "chargeback_reverse" } });
+  });
+
+  // Review L4. Pro is one unlock per account, so a second completed payment is
+  // money the buyer didn't need to spend — the owner will want to refund it.
+  it("warns about a second payment on an account that already had Pro", async () => {
+    const t = deps(async () => ({
+      outcome: "applied",
+      event_id: completed.event_id,
+      transaction_id: "txn_second",
+      user_id: "u-1",
+      already_pro: true,
+      purchase_status: "completed",
+      plan: "pro",
+      plan_changed: false,
+    }));
+
+    const res = await handlePaddleWebhook(signedRequest(body), t.deps);
+
+    expect(res.status).toBe(200);
+    expect(t.reports).toHaveLength(1);
+    expect(t.reports[0]).toMatchObject({
+      level: "warning",
+      tags: { transaction_id: "txn_second", user_id: "u-1" },
+    });
+    expect(t.reports[0].text).toMatch(/already had Pro/);
   });
 });

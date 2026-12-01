@@ -138,6 +138,21 @@ describe("createReporter", () => {
     ]);
   });
 
+  // Review L6. sync.ts tagged its reports function=sync-purchase even when
+  // create-checkout ran it, and a call site's tag used to win — so filtering
+  // Sentry on create-checkout missed them. The reporter knows which function
+  // it belongs to; a call site can't say otherwise.
+  it("keeps its own function name when a call site passes another", async () => {
+    const f = fakeSentry();
+    const reporter = createReporter(f.sentry, "create-checkout", { enabled: true }, logger().log);
+
+    await reporter.exception(new Error("boom"), { function: "sync-purchase", transaction_id: "txn_1" });
+
+    expect(f.calls).toContain("scope.tag:function=create-checkout");
+    expect(f.calls).not.toContain("scope.tag:function=sync-purchase");
+    expect(f.calls).toContain("scope.tag:transaction_id=txn_1");
+  });
+
   it("sends nothing to Sentry while monitoring is off, but still logs", async () => {
     const f = fakeSentry();
     const out = logger();
