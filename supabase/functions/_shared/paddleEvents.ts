@@ -24,9 +24,11 @@ export type ParsedPaddleEvent = {
   // Whether any item sells the configured price. A transaction only.
   priceMatches: boolean;
   occurredAt: string | null;
+  // No `type`: whether an adjustment is full is decided by its money, in the
+  // database, and its result says what became of the purchase. Paddle's label
+  // disagrees with that whenever items are listed (review L8).
   adjustment: {
     action: string | null;
-    type: string | null;
     status: string | null;
   } | null;
 };
@@ -37,16 +39,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function str(value: unknown): string | null {
   return typeof value === "string" && value !== "" ? value : null;
-}
-
-// Mirrors the fallback in apply_paddle_event, so a tag can never disagree with
-// what the database decided: an adjustment is `full` only if every item is.
-function adjustmentType(data: Record<string, unknown>): string | null {
-  const explicit = str(data.type);
-  if (explicit) return explicit;
-  const items = Array.isArray(data.items) ? data.items : [];
-  if (items.length === 0) return "partial";
-  return items.every((i) => isRecord(i) && i.type === "full") ? "full" : "partial";
 }
 
 export function parsePaddleEvent(
@@ -89,7 +81,6 @@ export function parsePaddleEvent(
       occurredAt,
       adjustment: {
         action: str(data.action),
-        type: adjustmentType(data),
         status: str(data.status),
       },
     };
