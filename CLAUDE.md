@@ -337,15 +337,21 @@ by another, older open ones are cancelled, and `claim_checkout` leases the accou
 tabs can't both create one (409 `checkout_in_progress`). Verify purchase skips a completed
 transaction whose `adjusted_totals` show the money all went back.
 
+**Operating it** — reading `webhook_events`, what each alert means, re-running a wrongly ignored
+event, correcting a purchase by hand plus `recompute_plan`, and the sandbox-to-live switch with
+the SQL that clears the sandbox's rows — is [docs/runbooks/payments.md](docs/runbooks/payments.md).
+
 ### Edge Functions
 
 [supabase/functions/](supabase/functions/) holds `paddle-webhook` (`verify_jwt = false` in
 config.toml — the Paddle-Signature HMAC is its authentication), `create-checkout` and
 `sync-purchase`. **The request logic is pure TypeScript in `_shared/`** (`webhook.ts`,
 `checkout.ts`, `sync.ts`, `paddleApi.ts`, `paddleSignature.ts`, `paddleEvents.ts`, `http.ts`,
-`monitoring.ts`) taking its database, Paddle, Sentry and reporter as arguments, so vitest drives it
-with recorders (`tests/logic/`). Only `runtime.ts`, `sentry.ts` and the `index.ts` entries touch
-`Deno.*` or `npm:` — keep it that way, or vitest can't import the logic.
+`monitoring.ts`, `alerts.ts`) taking its database, Paddle, Sentry and reporter as arguments, so
+vitest drives it with recorders (`tests/logic/`). Only `runtime.ts`, `sentry.ts` and the `index.ts`
+entries touch `Deno.*` or `npm:` — keep it that way, or vitest can't import the logic. The wiring
+the entries share (the lazy `paddle()` client, `syncDepsWith`) lives in `runtime.ts`, not in each
+entry.
 
 `supabase/functions/` is excluded from the root tsconfig and ESLint; `npm run functions:check`
 (`deno check`) is its type check, and CI runs it. Pin `npm:` versions exactly. Deno 2.9 refuses a
@@ -358,6 +364,19 @@ are set by hand with `supabase secrets set`; no build pushes them
 and must match the key's `_sdbx_`/`_live_` marker — misconfigured money fails loudly. Sentry is
 Edge-Functions-only (app-wide monitoring is Phase 5): default integrations off, tags inside
 `withScope`, `flush` before every response, a no-op without a DSN.
+
+**What reaches Sentry is chosen, not everything** (2026-11-30). Before, only `failed` events did —
+which is how a whole refund ignored as "partial" went unnoticed, and how a webhook that never
+arrives would still: every buyer gets Pro from Verify purchase, and no refund is ever seen.
+[alerts.ts](supabase/functions/_shared/alerts.ts) holds the warning rules, pure and shared by the
+webhook and the payment check: an approved refund, chargeback or reversal on one of our purchases
+that came back ignored or stale (a copy of a refund already counted excepted) or that left Pro
+on; a second payment on an account that had Pro; Pro arriving by a payment check rather than the
+webhook; a pending purchase found paid and refunded. The other direction matters as much: an
+unsigned or stale request to the public webhook URL is **logged only** — scanners send them, and
+so does the deploy's smoke test — and only a signature *mismatch* (a wrong secret) is an error.
+The reporter always tags its own `function` name, whatever a call site passes: a hard-coded
+`function: "sync-purchase"` once filed create-checkout's errors under the wrong function.
 
 **Sentry must never be able to take a function down** ([monitoring.ts](supabase/functions/_shared/monitoring.ts)).
 On 2026-11-30 every request to all three functions answered `500 WORKER_ERROR` in production — a
@@ -384,6 +403,14 @@ Vercel **production** builds only ([scripts/vercel-migrate.mjs](scripts/vercel-m
 build has no Docker). A failure in either aborts the build, so database, functions and app ship
 together, in that order. It needs `SUPABASE_DB_URL`, `SUPABASE_ACCESS_TOKEN` and
 `SUPABASE_PROJECT_REF` in Vercel's Production scope, and refuses to run without all three.
+
+**Then it smoke-tests the webhook** (2026-11-30): an unsigned POST to
+`https://<ref>.supabase.co/functions/v1/paddle-webhook` must come back `401` with the handler's own
+`invalid signature` body — a 401 from the gateway instead is what losing `verify_jwt = false`
+looks like — or the build fails. The Sentry-init crash deployed cleanly and answered 500 to
+everything, and nothing noticed. If it fails, the broken functions are already live: redeploy the
+last commit that worked (which deploys its functions); Vercel's Instant Rollback only reverts the
+app.
 
 The script pins the CLI (`SUPABASE_CLI`) to **the same exact version as CI**, and
 `tests/lib/vercel_migrate.test.ts` fails if the two drift — bump them together. Unpinned, a deploy of

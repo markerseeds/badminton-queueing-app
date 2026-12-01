@@ -1068,6 +1068,25 @@ Track choices here so the "why" isn't lost.
 
 ## Changelog
 
+- **2026-11-30** — **Payments hardening, part 2: alerts and operations** (review M2, L5–L8, the
+  ops items and the cleanups). Only `failed` events used to reach Sentry; now a person also hears
+  about:
+  - an approved refund, chargeback or reversal on one of our purchases that came back ignored or
+    stale, or that left Pro on (the 2026-11-30 dashboard refund was silent for exactly this
+    reason);
+  - a second payment on an account that already had Pro;
+  - Pro arriving by Verify purchase or create-checkout's payment check rather than the webhook, and
+    a pending purchase found paid and refunded. Both mean the webhook was late or isn't arriving,
+    which otherwise shows nowhere.
+
+  The other direction: unsigned or stale requests to the public webhook URL are only logged, and
+  the reporter's own function tag can no longer be overridden by a call site. The production build
+  now **smoke-tests the deployed webhook** and fails unless the handler itself refuses an unsigned
+  request with 401. The misleading `adjustment.type` field is gone, the duplicated function
+  wiring is shared, and the pricing page shows one Verify button at a time.
+  [docs/runbooks/payments.md](docs/runbooks/payments.md) covers the alerts, recovering a missed
+  or wrongly ignored event, correcting a purchase by hand with `recompute_plan`, and the
+  sandbox-to-live switch, including the SQL that clears the sandbox's rows.
 - **2026-11-30** — **Payments hardening, part 1: money correctness** (from the pre-live payment
   review, findings M1, M3–M5 and L1–L4). Before this, a buyer could keep Pro after getting their
   money back in four ways, and two kinds of refund went missing quietly:
