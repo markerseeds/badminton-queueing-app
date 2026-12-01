@@ -902,7 +902,8 @@ Track choices here so the "why" isn't lost.
 - [x] **Refund policy:**
   - An approved full refund, a chargeback, or a chargeback warning turns Pro off.
   - A partial refund doesn't.
-  - A chargeback the seller wins (`chargeback_reverse`) turns Pro back on.
+  - A chargeback the seller wins (`chargeback_reverse`) turns Pro back on — unless the buyer was
+    refunded as well (see "a refund sticks" below).
   - A refund still pending approval changes nothing.
 
   The chargeback warning was added on 2026-11-30. Paddle raises one on an early fraud warning and
@@ -917,6 +918,19 @@ Track choices here so the "why" isn't lost.
   full when its `totals.total` covers what the buyer was charged (tax-inclusive) in the same
   currency, or it says `type: "full"`. If there's no amount to compare, every item must say "full".
   Anything less is partial and keeps Pro.
+
+  **Refunds count together** _(2026-11-30, the owner's decision on the payment review's M3)_. Each
+  approved refund is recorded once — keyed by Paddle's adjustment id, so the same refund arriving
+  approved in both `adjustment.created` and `adjustment.updated` counts once — and when the
+  approved refunds on a purchase add up to the full price, Pro turns off. A single partial refund
+  that leaves money paid still keeps Pro. A chargeback counts with them: a small refund followed by
+  a dispute for the rest returns everything, so it ends Pro too (and if the bank finds for the
+  seller, the buyer has paid again, less the refund, and Pro comes back).
+
+  **A refund sticks** _(2026-11-30, review M1)_. Once a purchase is refunded, no later chargeback
+  or reversal brings Pro back: "refunded" is its own fact (`refunded_at`), and chargebacks and
+  reversals are ordered only against each other. Before, a chargeback overwrote the refund and a won
+  dispute restored Pro to a buyer who had every penny back.
 - [x] **A `chargeback_warning` turns Pro off — decided.** Paddle raises one on an early fraud
   warning and refunds the buyer automatically. It was first built as *ignored*, which let such a
   buyer keep Pro; the owner ruled it ends Pro like any full refund (see the refund policy above).
@@ -931,8 +945,9 @@ Track choices here so the "why" isn't lost.
   which isn't the owner and could never read `entitlements`. The buyer's own page polls
   `my_limits()` once Paddle reports the checkout complete. _(2026-11-24)_
 - [x] **Error monitoring is Sentry in the Edge Functions only**, because that's where a failure
-  costs a customer money. `webhook_events` keeps every raw payload alongside. App-wide monitoring
-  stays in Phase 5. _(2026-11-24)_
+  costs a customer money. `webhook_events` keeps every payload alongside — without card details
+  or addresses since 2026-11-30, which the privacy policy depends on. App-wide monitoring stays in
+  Phase 5. _(2026-11-24)_
 - [x] **Testing before go-live runs on the production Supabase project, connected to Paddle's
   sandbox.** Test purchases are refunded or removed afterwards so nobody stays Pro, in keeping with
   3a's nobody-is-grandfathered decision. _(2026-11-24)_
@@ -1053,6 +1068,31 @@ Track choices here so the "why" isn't lost.
 
 ## Changelog
 
+- **2026-11-30** — **Payments hardening, part 1: money correctness** (from the pre-live payment
+  review, findings M1, M3–M5 and L1–L4). Before this, a buyer could keep Pro after getting their
+  money back in four ways, and two kinds of refund went missing quietly:
+  - **A refund sticks.** A chargeback overwrote an earlier refund, and its reversal then restored
+    Pro. Refunds are now their own fact (`refunded_at`, set once, never cleared, tied to the
+    status by a constraint), and chargebacks and reversals are ordered only against each other.
+  - **Refunds add up**, per the owner's decision. Every approved adjustment is recorded once, by
+    Paddle's adjustment id, in the new `purchase_adjustments`; Pro ends when the refunds reach the
+    price, or when a chargeback takes what the refunds left.
+  - **Another product's refunds are ignored**, not failed for two days, when its completion was
+    already ignored. **A refund that lands before its purchase completes fails and is retried**
+    rather than being judged by Paddle's labels.
+  - **No card details or addresses are stored**, from now on and in the rows already kept.
+  - **Verify purchase** skips a transaction whose adjusted totals show the money went back, and
+    dates its event by `billed_at`.
+  - **create-checkout fails closed** (503) when it can't confirm an earlier payment, **reuses** a
+    checkout that is still open instead of creating another, cancels older open ones, and holds a
+    30-second per-account lease so two tabs can't both create one.
+  - **`recompute_plan(user_id)`**, service_role only, factored out of `apply_paddle_event` for
+    operators; and the function now says *why* it ignored an event (`reason`, kept on the event
+    row), what became of the purchase, and when a completion is a second payment.
+
+  Two new migrations; the production ones are untouched. TDD'd: every behaviour test, including the
+  review's probes A–H, was watched fail on the old function first. Alerts, the deploy smoke test and
+  the payments runbook follow in part 2.
 - **2026-11-30** — **Hotfix: a full refund from Paddle's dashboard left the buyer Pro.** In the sandbox
   run, the owner refunded the whole $60.00 purchase. Paddle said "Full refund issued", but both
   adjustment events carried `type: "partial"` at the top level (with one item marked `"full"`), and

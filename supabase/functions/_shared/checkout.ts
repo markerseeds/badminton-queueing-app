@@ -11,6 +11,11 @@
 //     lets "Verify purchase" recover a payment whose webhook never arrived;
 //   * the buyer is attached to a Paddle customer for the account's own verified
 //     email, so Paddle's receipts and refunds line up with one account.
+//
+// And it never hands out a second payable transaction when one is already
+// open (review L4, 2026-11-30): the newest one still payable is reused, older
+// ones are cancelled, and a per-account lease keeps two tabs from both
+// creating one at the same moment.
 
 import { bearerToken, corsHeaders, json, type AuthUser } from "./http.ts";
 import type { Reporter } from "./report.ts";
@@ -23,8 +28,15 @@ export type CheckoutDeps = {
   appName: string;
   getUser: (token: string) => Promise<CheckoutUser | null>;
   accountPlan: (userId: string) => Promise<"free" | "pro">;
-  // Checks the caller's pending purchases with Paddle first (see sync.ts).
+  // One checkout at a time per account: claimed before the check of earlier
+  // payments, released once the transaction is recorded, and expiring by
+  // itself if this function dies in between (claim_checkout in Postgres).
+  claimCheckout: (userId: string) => Promise<boolean>;
+  releaseCheckout: (userId: string) => Promise<void>;
+  // Checks the caller's pending purchases with Paddle first, failing closed
+  // (see sync.ts).
   reconcile: (userId: string) => Promise<SyncResult>;
+  cancelTransaction: (id: string) => Promise<void>;
   findOrCreateCustomer: (email: string) => Promise<string>;
   createTransaction: (input: {
     priceId: string;
@@ -72,36 +84,96 @@ export async function handleCreateCheckout(req: Request, deps: CheckoutDeps): Pr
 
   const tags = { function: "create-checkout", user_id: user.id };
 
+  // One unlock per account. The cheap check first…
   try {
-    // One unlock per account. The cheap check first…
     if ((await deps.accountPlan(user.id)) === "pro") {
       return refuse(409, "already_pro", "This account already has Pro.");
-    }
-    // …then the one that costs a Paddle call per pending purchase: a payment
-    // that went through but whose webhook is late or lost leaves the buyer
-    // looking free, and tapping Buy again must find it rather than charge again.
-    const reconciled = await deps.reconcile(user.id);
-    if (reconciled.plan === "pro") {
-      return refuse(409, "already_pro", "We found your payment — this account already has Pro.");
-    }
-    if (reconciled.processing) {
-      return refuse(
-        409,
-        "payment_processing",
-        "Your payment is still being processed — Pro will arrive in a moment.",
-      );
     }
   } catch (e) {
     await deps.reporter.exception(e, tags);
     return refuse(500, "server_error", "Couldn't start checkout. Please try again.");
   }
 
+  let claimed: boolean;
+  try {
+    claimed = await deps.claimCheckout(user.id);
+  } catch (e) {
+    await deps.reporter.exception(e, tags);
+    return refuse(500, "server_error", "Couldn't start checkout. Please try again.");
+  }
+  if (!claimed) {
+    return refuse(
+      409,
+      "checkout_in_progress",
+      "A checkout is already opening for this account. Finish it there, or try again in a moment.",
+    );
+  }
+
+  try {
+    return await checkoutUnderLease({ id: user.id, email: user.email }, deps.priceId, deps, tags);
+  } finally {
+    // Best effort: an unreleased lease runs out by itself within seconds.
+    try {
+      await deps.releaseCheckout(user.id);
+    } catch (e) {
+      await deps.reporter.exception(e, tags);
+    }
+  }
+}
+
+async function checkoutUnderLease(
+  user: { id: string; email: string },
+  priceId: string,
+  deps: CheckoutDeps,
+  tags: Record<string, string>,
+): Promise<Response> {
+  // …then the one that costs a Paddle call per pending purchase: a payment
+  // that went through but whose webhook is late or lost leaves the buyer
+  // looking free, and tapping Buy again must find it rather than charge again.
+  // If it can't be confirmed either way, no new checkout opens (review L3).
+  let reconciled: SyncResult;
+  try {
+    reconciled = await deps.reconcile(user.id);
+  } catch (e) {
+    await deps.reporter.exception(e, tags);
+    return refuse(
+      503,
+      "payment_unconfirmed",
+      "We couldn't check on an earlier payment just now, so no new checkout was started. Please try again in a minute.",
+    );
+  }
+  if (reconciled.plan === "pro") {
+    return refuse(409, "already_pro", "We found your payment — this account already has Pro.");
+  }
+  if (reconciled.processing) {
+    return refuse(
+      409,
+      "payment_processing",
+      "Your payment is still being processed — Pro will arrive in a moment.",
+    );
+  }
+
+  // An earlier checkout still open to pay is handed back rather than joined by
+  // another — the newest that sells today's price. The rest are cancelled, so
+  // they stop being payable at their checkout URLs; one that won't cancel is
+  // reported and left, as it was before any of this.
+  const reuse = reconciled.open.find((t) => t.sellsPrice);
+  for (const t of reconciled.open) {
+    if (t === reuse) continue;
+    try {
+      await deps.cancelTransaction(t.id);
+    } catch (e) {
+      await deps.reporter.exception(e, { ...tags, transaction_id: t.id });
+    }
+  }
+  if (reuse) return json({ transactionId: reuse.id }, 200, corsHeaders);
+
   let customerId: string;
   let transactionId: string;
   try {
     customerId = await deps.findOrCreateCustomer(user.email);
     const txn = await deps.createTransaction({
-      priceId: deps.priceId,
+      priceId,
       customerId,
       // Read back by apply_paddle_event only when the pending row below is
       // missing; `app` tells this app's transactions apart in Paddle's
@@ -119,7 +191,7 @@ export async function handleCreateCheckout(req: Request, deps: CheckoutDeps): Pr
       user_id: user.id,
       provider_transaction_id: transactionId,
       provider_customer_id: customerId,
-      price_id: deps.priceId,
+      price_id: priceId,
     });
   } catch (e) {
     // Without this row the webhook could still find the buyer through

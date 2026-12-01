@@ -252,46 +252,72 @@ both containment modules and `sessionStore` already imports `auth` (the reverse 
 ### Purchases: Pro is derived, and one function decides
 
 Paddle is the merchant of record. `plan = 'pro'` is **never set directly**: it is recomputed after
-every event as "this account holds at least one `purchases` row that is `completed`". That is what
-lets out-of-order delivery, buying twice and partial refunds need no special cases — there is no
-"turn Pro off" event that can overtake the "turn it on" one. A plan written by hand into
-`entitlements` is overwritten by the next event for that account.
+every event as "this account holds at least one `purchases` row that is `completed`" — paid, not
+refunded, not lost to a dispute. That is what lets out-of-order delivery, buying twice and partial
+refunds need no special cases — there is no "turn Pro off" event that can overtake the "turn it on"
+one. A plan written by hand into `entitlements` is overwritten by the next event for that account.
+The recompute is its own function, **`recompute_plan(user_id)`** (service_role only), which is also
+what an operator calls after correcting a purchase by hand.
 
 Every path to a plan change goes through **`apply_paddle_event(p_event, p_price_id)`** — created by
 [20261124112531_phase3c_purchases.sql](supabase/migrations/20261124112531_phase3c_purchases.sql) and
 **currently defined by
-[20261130073159_refund_full_by_amount.sql](supabase/migrations/20261130073159_refund_full_by_amount.sql)**:
+[20261130180000_refunds_stick_and_add_up.sql](supabase/migrations/20261130180000_refunds_stick_and_add_up.sql)**:
 the webhook, and "Verify purchase" (which wraps an API transaction as a made-up
-`sync:<txn>:<updated_at>` event). It is `SECURITY INVOKER` and callable by `service_role` alone.
-Rules a change must keep:
+`sync:<txn>:<updated_at>` event, dated by `billed_at`). It is `SECURITY INVOKER` and callable by
+`service_role` alone. Its result carries a `reason` for every `ignored` or `stale` outcome (also kept
+on the `webhook_events` row), the purchase's status afterwards, and `already_pro` for a second
+payment on an account that had Pro — what the Edge Functions alert on. Rules a change must keep:
 
-- **Dedupe on Paddle's `event_id`.** Step 1 upserts the raw payload into `webhook_events`
+- **Dedupe on Paddle's `event_id`.** Step 1 upserts the payload into `webhook_events`
   (`attempts + 1` on conflict); an event with `processed_at` set returns `duplicate`. Two copies
   arriving at once serialize on that row.
+- **No card details or addresses are stored** (2026-11-30). Step 1 stores
+  `paddle_payload_for_storage(p_event)`: every payment's `method_details` (brand, last four, expiry,
+  cardholder name) and `data.address` / `business` / `customer` removed, and an event type the app
+  doesn't act on kept as a bare reference. Both paths store through it; the privacy policy depends
+  on it.
 - **A failed event stays unprocessed.** Step 2 runs in an inner `BEGIN … EXCEPTION`: on failure the
   effects roll back but the payload and `sqlstate: message` are kept, `processed_at` stays null, and
   the webhook answers 500 — so Paddle's retry (60 over ~2 days live, 3 over ~2 min in the sandbox)
   runs it again. Marking a failure processed would turn every retry into a silent `duplicate`.
-- **Order by `occurred_at`, never by delivery.** An event older than its purchase's `last_event_at`
-  is `stale` and changes nothing. An approved adjustment for a transaction never seen **fails**
-  (P0002) rather than being ignored: the likeliest cause is that its `transaction.completed` hasn't
-  arrived yet, and its fullness can't be judged without the purchase anyway.
+- **Order by `occurred_at`, never by delivery — but only what can be overtaken.** A completion
+  older than its purchase's `last_event_at` is `stale`; a chargeback or reversal older than the
+  purchase's newest one is `stale`. **A refund is never stale**: money returned stays returned,
+  whatever order it arrives in. (Judged against one `last_event_at`, a refund delivered after a
+  newer chargeback was dropped, and the reversal then restored Pro.)
+- **"Not ours" vs "not yet".** An approved adjustment with no completed purchase behind it is
+  `ignored` (`not_ours`) when that transaction's `transaction.completed` was itself ignored —
+  another product on the same Paddle account, whose refunds would otherwise fail for two days. Any
+  other — a transaction never seen, or create-checkout's row still `pending` — **fails** (P0002),
+  so Paddle's retry brings it back once the completion has landed: before that there is no amount
+  to judge it against.
 - **"Ours"** = sells `p_price_id` **or** create-checkout already wrote a pending row for it. The price
   is a parameter (it differs between sandbox and live and lives with the functions' secrets); the
   pending-row arm keeps a checkout opened just before a price change from being ignored after the
   customer paid.
-- **The refund policy is one condition**: only an *approved, full* refund / chargeback /
-  chargeback_warning / chargeback_reverse changes anything. **"Full" is decided by money, never by
-  Paddle's `type` label alone** (2026-11-30): a whole-purchase refund made from Paddle's dashboard
-  arrives as `type: "partial"` — Paddle defaults it to partial whenever items are listed — and was
-  ignored, leaving the buyer Pro. Full = top-level `type` "full", **or** `totals.total` ≥ the
-  purchase's `total` in the same currency (both tax-inclusive minor units; `total` stores
-  `grand_total`), **or**, when there is no money to compare (null purchase total, missing amount or
-  currency), every item saying "full". Anything else keeps Pro — the conservative reading. A chargeback warning is recorded as
-  `refunded` — Paddle refunds the buyer when it raises one — which is also why a later
-  `chargeback_reverse` doesn't restore it (a reversal only returns what a chargeback held).
-  Pending, rejected and partial adjustments, credits and a warning's reversal are `ignored`.
-  Nothing is taken from rooms — grandfathering, as in 3a.
+- **The refund policy: refunds add up, and a refund sticks** (2026-11-30). Every approved refund /
+  chargeback_warning / chargeback / chargeback_reverse on a completed purchase goes into
+  `purchase_adjustments`, **once per Paddle adjustment id** — adjustment.created and
+  adjustment.updated both report a refund, either may say approved. The purchase's status is
+  derived from that ledger:
+  - **`refunded`** once the refunds and chargeback warnings (Paddle refunds the buyer when it raises
+    one), in the purchase's currency, reach its `total` — both tax-inclusive minor units; `total`
+    stores `grand_total` — or any one of them Paddle itself called full (top-level `type` "full",
+    or every item "full" when there is no amount to compare). `refunded_at` is set then and **never
+    cleared**, and the constraint `purchases_refunded_at_matches_status` ties it to `status =
+    'refunded'`: no chargeback, reversal, later function or one-column hand edit can count a
+    refunded purchase toward Pro again.
+  - **`chargeback`** while the newest dispute event is a chargeback that takes the whole price, or
+    what the refunds left of it (a small refund, then a dispute for the rest).
+  - **`completed`** otherwise — so a won dispute restores Pro, unless the buyer was refunded too.
+
+  **"Full" is decided by money, never by Paddle's `type` label alone**: a whole-purchase refund
+  made from Paddle's dashboard arrives as `type: "partial"` (Paddle defaults it whenever items are
+  listed). A refund that leaves money paid keeps Pro and is still recorded — `applied`, purchase
+  `completed` — because the next one may complete the sum. Pending and rejected adjustments,
+  credits and a warning's reversal are `ignored`. Nothing is taken from rooms — grandfathering, as
+  in 3a.
 - **Open rooms learn by being touched.** When the plan moves, the same transaction bumps
   `updated_at` on the owner's rooms; `sessions` is already published, so every open device reloads
   its limits — the courtside tablet included, which isn't the owner and could never read
@@ -304,6 +330,12 @@ unit-tested): sign in → `createCheckout` → Paddle overlay → poll `my_limit
 `syncPurchase` → otherwise "payment received, Pro is on its way". create-checkout's 409s
 `already_pro` / `payment_processing` are good news — it reconciles pending purchases with Paddle
 before creating a new transaction, which is what stops a late webhook from becoming a double charge.
+That reconcile **fails closed**: an earlier payment it can't confirm answers 503
+`payment_unconfirmed` instead of opening a checkout (a 404 — a transaction from the other Paddle
+environment — is passed over). A transaction still `draft`/`ready` is **reused** rather than joined
+by another, older open ones are cancelled, and `claim_checkout` leases the account for 30 s so two
+tabs can't both create one (409 `checkout_in_progress`). Verify purchase skips a completed
+transaction whose `adjusted_totals` show the money all went back.
 
 ### Edge Functions
 
@@ -364,7 +396,8 @@ for publication changes) — they get replayed against fresh stacks constantly.
 
 **Never edit a migration that has reached production** — `db push` won't re-run it there, so the edit
 would only ever exist locally and in CI. Redefine with `create or replace` in a new one instead, as
-`20261130073159_refund_full_by_amount.sql` does for `apply_paddle_event`.
+`20261130073159_refund_full_by_amount.sql` and `20261130180000_refunds_stick_and_add_up.sql` do
+for `apply_paddle_event`.
 
 A new table needs three things:
 
@@ -373,8 +406,8 @@ A new table needs three things:
 2. added to the `supabase_realtime` publication.
 3. its grants thought about — see below.
 
-Skip 1 and 2 when nothing subscribes to the table; `entitlements`, `room_claims`, `purchases` and
-`webhook_events` all do, each saying so in a comment.
+Skip 1 and 2 when nothing subscribes to the table; `entitlements`, `room_claims`, `purchases`,
+`webhook_events`, `purchase_adjustments` and `checkout_leases` all do, each saying so in a comment.
 
 **On grants, a new table is born wide open, not locked down.** `pg_default_acl` carries
 `alter default privileges in schema public grant all on tables to anon, authenticated, service_role`
@@ -400,7 +433,8 @@ role may call needs `revoke execute on function … from public, anon, authentic
 
 The consequence is sharp: **a narrow column `grant` restricts nothing unless you `revoke` first.**
 `revoke all on <table> from anon, authenticated;` *then* `grant insert (…)`. Phase 2 does this for
-`sessions`, Phase 3b for `room_claims`, Phase 3c for `purchases` and `webhook_events`. Revoking also
+`sessions`, Phase 3b for `room_claims`, Phase 3c for `purchases` and `webhook_events`, and its
+hardening for `purchase_adjustments` and `checkout_leases`. Revoking also
 makes refusals honest — with no grant PostgREST raises 42501, where RLS-with-no-policy silently
 matches zero rows.
 

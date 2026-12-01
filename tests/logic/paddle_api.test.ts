@@ -160,6 +160,18 @@ describe("createPaddleApi", () => {
     });
   });
 
+  // Review L4: an abandoned checkout stays payable at its checkout URL, so
+  // create-checkout cancels the ones it won't reuse.
+  it("cancels a transaction", async () => {
+    const { fetch, calls } = fakeFetch(() => ok({ id: "txn_old", status: "canceled" }));
+
+    await createPaddleApi(config, fetch).cancelTransaction("txn_old");
+
+    expect(calls[0].method).toBe("PATCH");
+    expect(calls[0].url).toBe("https://sandbox-api.paddle.com/transactions/txn_old");
+    expect(calls[0].body).toEqual({ status: "canceled" });
+  });
+
   it("turns a Paddle error into a PaddleApiError carrying status, code and detail", async () => {
     const { fetch } = fakeFetch(() => paddleError(403, "forbidden", "You aren't permitted to perform this request."));
 

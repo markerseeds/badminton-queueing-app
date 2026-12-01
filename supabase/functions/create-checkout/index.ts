@@ -12,10 +12,12 @@ import {
   accountPlanWith,
   adminClient,
   applyEventWith,
+  claimCheckoutWith,
   env,
   getUserWith,
   insertPendingWith,
   listPendingWith,
+  releaseCheckoutWith,
 } from "../_shared/runtime.ts";
 import { sentryReporter } from "../_shared/sentry.ts";
 import { syncPendingPurchases } from "../_shared/sync.ts";
@@ -42,6 +44,8 @@ Deno.serve(async (req) => {
       reporter,
       getUser: getUserWith(db),
       accountPlan: accountPlanWith(db),
+      claimCheckout: claimCheckoutWith(db),
+      releaseCheckout: releaseCheckoutWith(db),
       reconcile: (userId) =>
         syncPendingPurchases(userId, {
           priceId: priceId ?? "",
@@ -50,7 +54,11 @@ Deno.serve(async (req) => {
           applyEvent: applyEventWith(db),
           accountPlan: accountPlanWith(db),
           reporter,
+          // A new checkout is about to open: an earlier payment that can't be
+          // confirmed must stop it (review L3).
+          failClosed: true,
         }),
+      cancelTransaction: (id) => paddle().cancelTransaction(id),
       findOrCreateCustomer: (email) => paddle().findOrCreateCustomer(email),
       createTransaction: (input) => paddle().createTransaction(input),
       insertPending: insertPendingWith(db),

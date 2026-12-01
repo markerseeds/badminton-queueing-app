@@ -12,15 +12,23 @@ import { parsePaddleEvent } from "./paddleEvents.ts";
 import { verifyPaddleSignature } from "./paddleSignature.ts";
 import type { Reporter } from "./report.ts";
 
-// What apply_paddle_event() returns. See its migration for the outcomes.
+// What apply_paddle_event() returns. See its migration
+// (20261130180000_refunds_stick_and_add_up.sql) for the outcomes and reasons.
 export type ApplyResult = {
   outcome: "applied" | "duplicate" | "ignored" | "stale" | "failed";
+  // Why an ignored or stale event was: not_ours, already_recorded, …
+  reason?: string | null;
   event_id?: string;
   event_type?: string;
   transaction_id?: string | null;
   user_id?: string | null;
   plan?: "free" | "pro" | null;
   plan_changed?: boolean;
+  // The purchase's status after the event; null when it concerns none of ours.
+  purchase_status?: "pending" | "completed" | "refunded" | "chargeback" | null;
+  // A new completion on an account that already held another completed
+  // purchase: a second payment.
+  already_pro?: boolean;
   sqlstate?: string;
   error?: string;
 };

@@ -34,7 +34,7 @@ export function newTransactionId(): string {
   return `txn_test_${suffix()}`;
 }
 
-function newEventId(): string {
+export function newEventId(): string {
   return `evt_test_${suffix()}`;
 }
 
@@ -104,13 +104,58 @@ const adjustmentFixture: Record<AdjustmentKind, string> = {
 
 export function adjustmentEvent(
   kind: AdjustmentKind,
-  opts: { txn: string; occurredAt?: string; eventId?: string },
+  opts: {
+    txn: string;
+    occurredAt?: string;
+    eventId?: string;
+    // Paddle's `adj_…`. The fixture's own id by default, which is what pairs
+    // a refund's adjustment.created with its adjustment.updated; two refunds
+    // of one purchase need two ids, because that is what refunds add up by.
+    adjustmentId?: string;
+    // Resizes the adjustment (items[0] and totals), in minor units.
+    amount?: { total: string; subtotal: string; tax: string; currency?: string };
+    // The top-level `type`, and every item's.
+    type?: string;
+    itemType?: string;
+  },
 ): PaddleEvent {
   const e = loadFixture(adjustmentFixture[kind]);
+  const data = e.data as Record<string, unknown> & {
+    items: { type: string; amount: string; totals?: Record<string, string> }[];
+    totals: Record<string, string>;
+  };
   e.event_id = opts.eventId ?? newEventId();
   if (opts.occurredAt) e.occurred_at = opts.occurredAt;
-  (e.data as Record<string, unknown>).transaction_id = opts.txn;
+  data.transaction_id = opts.txn;
+  if (opts.adjustmentId) data.id = opts.adjustmentId;
+  if (opts.amount) {
+    const { total, subtotal, tax } = opts.amount;
+    const currency = opts.amount.currency ?? "USD";
+    data.items[0].amount = total;
+    data.items[0].totals = { subtotal, tax, total };
+    data.totals = { ...data.totals, subtotal, tax, total, currency_code: currency };
+    data.currency_code = currency;
+  }
+  if (opts.type) data.type = opts.type;
+  if (opts.itemType) for (const item of data.items) item.type = opts.itemType;
   return e;
+}
+
+export function newAdjustmentId(): string {
+  return `adj_test_${suffix()}`;
+}
+
+// What webhook_events keeps of an event: all of it but the card details and
+// any address, which nothing needs and the privacy policy says we don't hold
+// (paddle_payload_for_storage; review M5, 2026-11-30).
+export function asStored(event: PaddleEvent): PaddleEvent {
+  const copy = structuredClone(event);
+  const data = copy.data as Record<string, unknown>;
+  for (const key of ["address", "business", "customer"]) delete data[key];
+  for (const payment of (data.payments ?? []) as Record<string, unknown>[]) {
+    delete payment.method_details;
+  }
+  return copy;
 }
 
 // ISO timestamps a fixed distance apart, for ordering tests. Paddle's own

@@ -21,12 +21,16 @@ import {
 } from "../helpers/db";
 import {
   adjustmentEvent,
+  asStored,
   at,
   completedEvent,
+  newAdjustmentId,
+  newEventId,
   newTransactionId,
   TEST_PRICE_ID,
   type PaddleEvent,
 } from "../helpers/paddle";
+import { syncEventFor } from "../../supabase/functions/_shared/paddleEvents.ts";
 
 // Phase 3c: every verified Paddle delivery — and every "Verify purchase" sync —
 // goes through this one function, as service_role, which is the webhook's
@@ -124,7 +128,7 @@ describe("apply_paddle_event — purchases", () => {
       error: null,
     });
     expect(stored!.processed_at).not.toBeNull();
-    expect(stored!.payload).toEqual(event);
+    expect(stored!.payload).toEqual(asStored(event));
   });
 
   it("treats a redelivered event as a duplicate and changes nothing", async () => {
@@ -205,7 +209,7 @@ describe("apply_paddle_event — purchases", () => {
     const stored = await getWebhookEvent(svc, event.event_id);
     expect(stored).toMatchObject({ outcome: "failed", processed_at: null });
     expect(stored!.error).toMatch(/user/i);
-    expect(stored!.payload).toEqual(event);
+    expect(stored!.payload).toEqual(asStored(event));
   });
 
   it("ignores a transaction for another price", async () => {
@@ -215,11 +219,11 @@ describe("apply_paddle_event — purchases", () => {
 
     const result = await apply(event);
 
-    expect(result.outcome).toBe("ignored");
+    expect(result).toMatchObject({ outcome: "ignored", reason: "not_ours" });
     expect(await getPurchase(svc, txn)).toBeNull();
     expect(await accountPlan(svc, userId)).toBe("free");
     const stored = await getWebhookEvent(svc, event.event_id);
-    expect(stored).toMatchObject({ outcome: "ignored" });
+    expect(stored).toMatchObject({ outcome: "ignored", reason: "not_ours" });
     expect(stored!.processed_at).not.toBeNull();
   });
 
@@ -241,7 +245,7 @@ describe("apply_paddle_event — purchases", () => {
     const stored = await getWebhookEvent(svc, event.event_id);
     expect(stored).toMatchObject({ outcome: "failed", processed_at: null });
     expect(stored!.error).toMatch(/23514/);
-    expect(stored!.payload).toEqual(event);
+    expect(stored!.payload).toEqual(asStored(event));
   });
 });
 
@@ -253,11 +257,17 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
 
     const result = await apply(adjustmentEvent("refund-approved", { txn, occurredAt: at(-1) }));
 
-    expect(result).toMatchObject({ outcome: "applied", plan: "free", plan_changed: true });
+    expect(result).toMatchObject({
+      outcome: "applied",
+      plan: "free",
+      plan_changed: true,
+      purchase_status: "refunded",
+    });
     expect(await accountPlan(svc, userId)).toBe("free");
     const purchase = await getPurchase(svc, txn);
     expect(purchase!.status).toBe("refunded");
     expect(purchase!.revoked_at).not.toBeNull();
+    expect(purchase!.refunded_at).not.toBeNull();
   });
 
   it("changes nothing for a refund still pending approval", async () => {
@@ -267,11 +277,14 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
 
     const result = await apply(adjustmentEvent("refund-pending", { txn, occurredAt: at(-1) }));
 
-    expect(result.outcome).toBe("ignored");
+    expect(result).toMatchObject({ outcome: "ignored", reason: "not_approved" });
     expect(await accountPlan(svc, userId)).toBe("pro");
     expect((await getPurchase(svc, txn))!.status).toBe("completed");
   });
 
+  // Recorded rather than ignored since 2026-11-30, because refunds now add up
+  // (see "refunds add up" below) — but a refund that leaves money paid still
+  // leaves Pro in place.
   it("keeps Pro through a partial refund", async () => {
     const userId = await buyer();
     const txn = transaction();
@@ -279,7 +292,12 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
 
     const result = await apply(adjustmentEvent("refund-partial", { txn, occurredAt: at(-1) }));
 
-    expect(result.outcome).toBe("ignored");
+    expect(result).toMatchObject({
+      outcome: "applied",
+      plan: "pro",
+      plan_changed: false,
+      purchase_status: "completed",
+    });
     expect(await accountPlan(svc, userId)).toBe("pro");
     expect((await getPurchase(svc, txn))!.status).toBe("completed");
   });
@@ -318,6 +336,7 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
     const purchase = await getPurchase(svc, txn);
     expect(purchase!.status).toBe("refunded");
     expect(purchase!.revoked_at).not.toBeNull();
+    expect(purchase!.refunded_at).not.toBeNull();
   });
 
   // A reversal returns what a chargeback HELD. A warning held nothing — the
@@ -340,7 +359,7 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
   // partial rule — part of the money back leaves Pro in place. Partial by
   // AMOUNT, not just by label: since 2026-11-30 a whole-amount warning counts
   // as full whatever its `type` says.
-  it("ignores a partial chargeback warning, like a partial refund", async () => {
+  it("keeps Pro through a partial chargeback warning, like a partial refund", async () => {
     const userId = await buyer();
     const txn = transaction();
     await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
@@ -358,7 +377,7 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
 
     const result = await apply(partial);
 
-    expect(result.outcome).toBe("ignored");
+    expect(result).toMatchObject({ outcome: "applied", purchase_status: "completed" });
     expect(await accountPlan(svc, userId)).toBe("pro");
   });
 
@@ -378,21 +397,23 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
     expect((await getPurchase(svc, first))!.status).toBe("refunded");
   });
 
-  // Paddle does not promise delivery order. The realistic inversion: the
-  // checkout's pending row exists, the refund lands, and only then does the
-  // transaction.completed that preceded it arrive. Applying it would hand back
-  // Pro that was refunded.
-  it("ignores an event older than the last one applied to its purchase", async () => {
+  // Paddle does not promise delivery order, and "Verify purchase" reports a
+  // completion too. A completion older than the one already applied is stale.
+  // (A refund can no longer land before its completion and be overtaken by it:
+  // see "fails a refund that lands before its purchase completes".)
+  it("ignores a completion older than the one already applied", async () => {
     const userId = await buyer();
     const txn = transaction();
-    await seedPurchase(svc, { userId, transactionId: txn });
+    await apply(completedEvent({ txn, userId, occurredAt: at(-10) }));
 
-    await apply(adjustmentEvent("refund-approved", { txn, occurredAt: at(-1) }));
     const late = await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
 
-    expect(late.outcome).toBe("stale");
-    expect(await accountPlan(svc, userId)).toBe("free");
-    expect((await getPurchase(svc, txn))!.status).toBe("refunded");
+    expect(late).toMatchObject({
+      outcome: "stale",
+      reason: "older_event",
+      purchase_status: "completed",
+    });
+    expect(await accountPlan(svc, userId)).toBe("pro");
   });
 
   // The same rule protecting the other direction: the seller won the dispute,
@@ -405,7 +426,7 @@ describe("apply_paddle_event — refunds and chargebacks", () => {
     await apply(adjustmentEvent("chargeback-reverse", { txn, occurredAt: at(-10) }));
     const late = await apply(adjustmentEvent("chargeback", { txn, occurredAt: at(-20) }));
 
-    expect(late.outcome).toBe("stale");
+    expect(late).toMatchObject({ outcome: "stale", reason: "older_dispute" });
     expect(await accountPlan(svc, userId)).toBe("pro");
     expect((await getPurchase(svc, txn))!.status).toBe("completed");
   });
@@ -490,7 +511,7 @@ describe("apply_paddle_event — a refund is full by its amount, not its label",
       sized("refund-dashboard-full", { txn, occurredAt: at(-1) }, { total: "1000", subtotal: "893", tax: "107" }),
     );
 
-    expect(result.outcome).toBe("ignored");
+    expect(result).toMatchObject({ outcome: "applied", purchase_status: "completed" });
     expect(await accountPlan(svc, userId)).toBe("pro");
   });
 
@@ -506,7 +527,7 @@ describe("apply_paddle_event — a refund is full by its amount, not its label",
       sized("refund-dashboard-full", { txn, occurredAt: at(-1) }, { total: "5357", subtotal: "4783", tax: "574" }),
     );
 
-    expect(result.outcome).toBe("ignored");
+    expect(result).toMatchObject({ outcome: "applied", purchase_status: "completed" });
     expect(await accountPlan(svc, userId)).toBe("pro");
   });
 
@@ -523,17 +544,23 @@ describe("apply_paddle_event — a refund is full by its amount, not its label",
       ),
     );
 
-    expect(result.outcome).toBe("ignored");
+    expect(result).toMatchObject({ outcome: "applied", purchase_status: "completed" });
     expect(await accountPlan(svc, userId)).toBe("pro");
   });
 
-  // A row whose total was never recorded (create-checkout's pending row, when
-  // the refund lands before transaction.completed) has nothing to compare, so
-  // the items decide — all of them must say full.
+  // A completed purchase whose total was never recorded has nothing to compare
+  // against, so the items decide — all of them must say full. (A purchase that
+  // is still pending, its completion not yet arrived, fails instead: see
+  // "fails a refund that lands before its purchase completes".)
   it("falls back to every item saying full when the purchase has no total", async () => {
     const userId = await buyer();
     const txn = transaction();
-    await seedPurchase(svc, { userId, transactionId: txn });
+    await seedPurchase(svc, {
+      userId,
+      transactionId: txn,
+      status: "completed",
+      completedAt: at(-30),
+    });
 
     const result = await apply(
       sized(
@@ -550,7 +577,12 @@ describe("apply_paddle_event — a refund is full by its amount, not its label",
   it("stays conservative without a total when the items don't all say full", async () => {
     const userId = await buyer();
     const txn = transaction();
-    await seedPurchase(svc, { userId, transactionId: txn });
+    await seedPurchase(svc, {
+      userId,
+      transactionId: txn,
+      status: "completed",
+      completedAt: at(-30),
+    });
 
     const result = await apply(
       sized(
@@ -560,8 +592,8 @@ describe("apply_paddle_event — a refund is full by its amount, not its label",
       ),
     );
 
-    expect(result.outcome).toBe("ignored");
-    expect((await getPurchase(svc, txn))!.status).toBe("pending");
+    expect(result).toMatchObject({ outcome: "applied", purchase_status: "completed" });
+    expect((await getPurchase(svc, txn))!.status).toBe("completed");
   });
 
   // Fullness now needs the purchase, so an approved refund for a transaction
@@ -578,6 +610,393 @@ describe("apply_paddle_event — a refund is full by its amount, not its label",
     await apply(completedEvent({ txn, userId, occurredAt: at(-30), totals: SIXTY }));
     expect(await apply(refund)).toMatchObject({ outcome: "applied", plan: "free" });
     expect((await getPurchase(svc, txn))!.status).toBe("refunded");
+  });
+});
+
+// Review M1, probes A, B and H (2026-11-30). A refund is a fact that sticks: the
+// money is back with the buyer, and no chargeback or reversal after it changes
+// that. One status column used to hold both "refunded" and "disputed", so a
+// chargeback overwrote the refund and its reversal then restored Pro — to a
+// buyer who had every penny back. Refunds are their own fact now
+// (`refunded_at`), and chargebacks and reversals are ordered only against each
+// other.
+describe("apply_paddle_event — a refund sticks", () => {
+  // Probe A, "friendly fraud": refunded, disputed anyway, and the dispute lost
+  // because the refund had already been given — which sends a reversal.
+  it("keeps a refunded purchase refunded through a later chargeback and its reversal", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-40) }));
+    await apply(adjustmentEvent("refund-approved", { txn, occurredAt: at(-30) }));
+    await apply(adjustmentEvent("chargeback", { txn, occurredAt: at(-20) }));
+
+    const reversed = await apply(adjustmentEvent("chargeback-reverse", { txn, occurredAt: at(-10) }));
+
+    expect(reversed).toMatchObject({ outcome: "applied", plan: "free", purchase_status: "refunded" });
+    expect(await accountPlan(svc, userId)).toBe("free");
+    const purchase = await getPurchase(svc, txn);
+    expect(purchase!.status).toBe("refunded");
+    expect(purchase!.refunded_at).not.toBeNull();
+  });
+
+  // Probe B. Paddle refunds the buyer when it raises a warning, but the bank
+  // can still open the chargeback; Paddle then wins it by showing the refund.
+  it("keeps a chargeback warning's refund through the chargeback and reversal that follow", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-40) }));
+    await apply(adjustmentEvent("chargeback-warning", { txn, occurredAt: at(-30) }));
+    await apply(adjustmentEvent("chargeback", { txn, occurredAt: at(-20) }));
+
+    await apply(adjustmentEvent("chargeback-reverse", { txn, occurredAt: at(-10) }));
+
+    expect(await accountPlan(svc, userId)).toBe("free");
+    expect((await getPurchase(svc, txn))!.status).toBe("refunded");
+  });
+
+  // Probe H. A retry can deliver the refund after a chargeback that happened
+  // later; it used to be judged stale against it, and the reversal then
+  // restored Pro.
+  it("counts a refund delivered after a newer chargeback, and keeps it through the reversal", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-40) }));
+    await apply(adjustmentEvent("chargeback", { txn, occurredAt: at(-20) }));
+
+    const refund = await apply(adjustmentEvent("refund-approved", { txn, occurredAt: at(-30) }));
+    expect(refund).toMatchObject({ outcome: "applied", purchase_status: "refunded" });
+
+    await apply(adjustmentEvent("chargeback-reverse", { txn, occurredAt: at(-10) }));
+    expect(await accountPlan(svc, userId)).toBe("free");
+    expect((await getPurchase(svc, txn))!.status).toBe("refunded");
+  });
+
+  // The same rule as a constraint, so not even a hand edit or a later function
+  // can count a refunded purchase toward Pro: `refunded` and `refunded_at` move
+  // together or not at all.
+  it("refuses to write a refunded purchase back to completed, even as service_role", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
+    await apply(adjustmentEvent("refund-approved", { txn, occurredAt: at(-1) }));
+
+    const reopened = await svc
+      .from("purchases")
+      .update({ status: "completed" })
+      .eq("provider_transaction_id", txn);
+    expect(reopened.error?.code).toBe("23514");
+
+    const cleared = await svc
+      .from("purchases")
+      .update({ refunded_at: null })
+      .eq("provider_transaction_id", txn);
+    expect(cleared.error?.code).toBe("23514");
+
+    expect((await getPurchase(svc, txn))!.status).toBe("refunded");
+  });
+});
+
+// Review M3, and the owner's decision of 2026-11-30: refunds count together.
+// Every approved adjustment is recorded once, under Paddle's adjustment id, and
+// when the approved refunds reach the price Pro ends. A refund that leaves
+// money paid still keeps Pro — the partial-refund policy itself is unchanged.
+describe("apply_paddle_event — refunds add up", () => {
+  const HALF = { total: "1500", subtotal: "1250", tax: "250" };
+
+  // Probe C: two 50% refunds used to come back ignored, each judged alone.
+  it("turns Pro off when partial refunds add up to the price", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
+
+    const first = await apply(
+      adjustmentEvent("refund-partial", {
+        txn,
+        occurredAt: at(-20),
+        adjustmentId: newAdjustmentId(),
+        amount: HALF,
+      }),
+    );
+    expect(first).toMatchObject({ outcome: "applied", plan: "pro", purchase_status: "completed" });
+
+    const second = await apply(
+      adjustmentEvent("refund-partial", {
+        txn,
+        occurredAt: at(-10),
+        adjustmentId: newAdjustmentId(),
+        amount: HALF,
+      }),
+    );
+    expect(second).toMatchObject({
+      outcome: "applied",
+      plan: "free",
+      plan_changed: true,
+      purchase_status: "refunded",
+    });
+  });
+
+  // Paddle reports a refund in adjustment.created and again in
+  // adjustment.updated, and either may already say approved: two events, one
+  // refund. Counted twice, this half refund would reach the price.
+  it("counts one refund once, however many events report it approved", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
+    const adjustmentId = newAdjustmentId();
+    const created = adjustmentEvent("refund-partial", {
+      txn,
+      occurredAt: at(-20),
+      adjustmentId,
+      amount: HALF,
+    });
+    created.event_type = "adjustment.created";
+    await apply(created);
+
+    const updated = await apply(
+      adjustmentEvent("refund-partial", { txn, occurredAt: at(-19), adjustmentId, amount: HALF }),
+    );
+
+    expect(updated).toMatchObject({ outcome: "ignored", reason: "already_recorded" });
+    expect(await accountPlan(svc, userId)).toBe("pro");
+    expect((await getPurchase(svc, txn))!.status).toBe("completed");
+  });
+
+  // Probe D, buyer-driven: ask for a small refund, then dispute the rest.
+  // Together they return everything. If the bank later finds for the seller,
+  // the buyer has paid for Pro again — less the refund — so it comes back.
+  it("turns Pro off when a chargeback takes what a partial refund left, and back on if reversed", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    const REST = { total: "2000", subtotal: "1667", tax: "333" };
+    await apply(completedEvent({ txn, userId, occurredAt: at(-40) }));
+    await apply(adjustmentEvent("refund-partial", { txn, occurredAt: at(-30) }));
+
+    const chargeback = await apply(
+      adjustmentEvent("chargeback", {
+        txn,
+        occurredAt: at(-20),
+        amount: REST,
+        type: "partial",
+        itemType: "partial",
+      }),
+    );
+    expect(chargeback).toMatchObject({
+      outcome: "applied",
+      plan: "free",
+      purchase_status: "chargeback",
+    });
+
+    const reversed = await apply(
+      adjustmentEvent("chargeback-reverse", {
+        txn,
+        occurredAt: at(-10),
+        amount: REST,
+        type: "partial",
+        itemType: "partial",
+      }),
+    );
+    expect(reversed).toMatchObject({ outcome: "applied", plan: "pro", purchase_status: "completed" });
+  });
+});
+
+// Review M4 and L1. A Paddle notification destination covers the whole account,
+// not one product, and delivery order isn't promised. An approved adjustment
+// with no completed purchase behind it now tells "not ours" — ignored, so
+// another product's refunds don't fail for two days — from "not yet", which
+// fails so that Paddle's retry brings it back once the completion has landed.
+describe("apply_paddle_event — whose adjustment it is, and whether it's early", () => {
+  // Probe E: the completion was ignored as another product's, then its refund
+  // failed P0002 — 60 retries and 60 Sentry errors on a live account.
+  it("ignores a refund of a transaction this app didn't sell", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, priceId: "pri_some_other_product", occurredAt: at(-30) }));
+    const refund = adjustmentEvent("refund-approved", { txn, occurredAt: at(-1) });
+
+    const result = await apply(refund);
+
+    expect(result).toMatchObject({ outcome: "ignored", reason: "not_ours" });
+    const stored = await getWebhookEvent(svc, refund.event_id);
+    expect(stored).toMatchObject({ outcome: "ignored", reason: "not_ours", transaction_id: txn });
+    expect(stored!.processed_at).not.toBeNull();
+  });
+
+  // Probe F. create-checkout's pending row has no total yet, so the money
+  // couldn't be compared and the labels decided: a whole-amount refund
+  // labelled partial — the class of the 2026-11-30 bug — was ignored, and the
+  // completion that landed after it granted Pro. It fails now, like a refund
+  // for a transaction never seen, and applies on Paddle's retry.
+  it("fails a refund that lands before its purchase completes, then applies it once it has", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await seedPurchase(svc, { userId, transactionId: txn });
+    const refund = adjustmentEvent("refund-approved", {
+      txn,
+      occurredAt: at(-1),
+      type: "partial",
+      itemType: "partial",
+    });
+
+    expect(await apply(refund)).toMatchObject({ outcome: "failed", sqlstate: "P0002" });
+    expect((await getPurchase(svc, txn))!.status).toBe("pending");
+
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
+    expect(await accountPlan(svc, userId)).toBe("pro");
+
+    expect(await apply(refund)).toMatchObject({
+      outcome: "applied",
+      plan: "free",
+      purchase_status: "refunded",
+    });
+  });
+});
+
+// Review M5. Paddle's payloads carry the buyer's card (brand, last four digits,
+// expiry, cardholder name) and, from the API, can carry addresses. None of it
+// decides anything, and the privacy policy says we don't keep card details, so
+// it is gone before the payload is stored — on the webhook's path and on
+// "Verify purchase"'s alike, since both store through apply_paddle_event.
+describe("apply_paddle_event — what it keeps", () => {
+  function payments(payload: unknown) {
+    return ((payload as PaddleEvent).data as { payments: Record<string, unknown>[] }).payments;
+  }
+
+  it("stores a webhook payload without card details", async () => {
+    const userId = await buyer();
+    const event = completedEvent({ txn: transaction(), userId });
+    expect(payments(event)[0]).toHaveProperty("method_details");
+
+    await apply(event);
+
+    const stored = (await getWebhookEvent(svc, event.event_id))!.payload;
+    expect(payments(stored)[0]).not.toHaveProperty("method_details");
+    expect(payments(stored)[0]).toMatchObject({ amount: "3000", status: "captured" });
+    expect(stored).toEqual(asStored(event));
+  });
+
+  it("stores a synced transaction without card details or addresses", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+    await seedPurchase(svc, { userId, transactionId: txn });
+    const tx = completedEvent({ txn, userId }).data;
+    tx.address = { id: "add_x", country_code: "GB", postal_code: "SW1A 1AA", first_line: "1 Long Lane" };
+    tx.customer = { id: "ctm_x", email: "sam@example.com", name: "Sam Buyer" };
+    tx.business = { id: "biz_x", name: "Sam's Club" };
+    const event = syncEventFor(tx) as PaddleEvent;
+
+    expect(await apply(event)).toMatchObject({ outcome: "applied" });
+
+    const stored = (await getWebhookEvent(svc, event.event_id))!.payload as PaddleEvent;
+    expect(stored.data).not.toHaveProperty("address");
+    expect(stored.data).not.toHaveProperty("customer");
+    expect(stored.data).not.toHaveProperty("business");
+    expect(payments(stored)[0]).not.toHaveProperty("method_details");
+    expect(stored).toEqual(asStored(event));
+  });
+
+  // A destination subscribed to more than it needs (customer.*, address.*)
+  // would otherwise store an email or an address for nothing.
+  it("keeps only a reference to an event about something it never acts on", async () => {
+    const event = {
+      event_id: newEventId(),
+      event_type: "customer.updated",
+      occurred_at: at(0),
+      notification_id: "ntf_test_customer",
+      data: { id: "ctm_x", email: "sam@example.com", name: "Sam Buyer" },
+    };
+
+    expect(await apply(event)).toMatchObject({ outcome: "ignored", reason: "unhandled_event" });
+
+    expect((await getWebhookEvent(svc, event.event_id))!.payload).toEqual({
+      event_id: event.event_id,
+      event_type: "customer.updated",
+      occurred_at: event.occurred_at,
+      notification_id: "ntf_test_customer",
+      data: { id: "ctm_x" },
+    });
+  });
+});
+
+// Review L4. Pro is one unlock per account, so a second completed payment is
+// money the buyer didn't need to spend — two tabs, or an abandoned checkout
+// paid later. The result says so, so the functions can tell the owner to
+// refund it; nothing else changes.
+describe("apply_paddle_event — a second purchase", () => {
+  it("flags a purchase that completes on an account that already has Pro", async () => {
+    const userId = await buyer();
+    await apply(completedEvent({ txn: transaction(), userId, occurredAt: at(-30) }));
+
+    const second = await apply(completedEvent({ txn: transaction(), userId, occurredAt: at(-20) }));
+
+    expect(second).toMatchObject({
+      outcome: "applied",
+      already_pro: true,
+      plan: "pro",
+      plan_changed: false,
+    });
+  });
+
+  // Only a NEW completion counts: the webhook's copy after "Verify purchase"
+  // applied the same transaction (or a redelivery under a new event id) is the
+  // same payment.
+  it("doesn't flag the first purchase, or the same purchase reported again", async () => {
+    const userId = await buyer();
+    const txn = transaction();
+
+    expect(await apply(completedEvent({ txn, userId, occurredAt: at(-30) }))).toMatchObject({
+      outcome: "applied",
+      already_pro: false,
+    });
+    expect(await apply(completedEvent({ txn, userId, occurredAt: at(-20) }))).toMatchObject({
+      outcome: "applied",
+      already_pro: false,
+    });
+  });
+});
+
+// The operator's tool (docs/runbooks/payments.md): after a purchase has been
+// corrected by hand, bring the plan — and every open room — up to date without
+// waiting for another event. The same function apply_paddle_event uses.
+describe("recompute_plan", () => {
+  async function recompute(userId: string, client: SupabaseClient = svc) {
+    return client.rpc("recompute_plan", { p_user_id: userId });
+  }
+
+  it("recomputes a plan from purchases, touching rooms only when it moves", async () => {
+    const userId = await buyer();
+    const roomId = await createTestSession(svc, 2, { ownerId: userId });
+    rooms.push(roomId);
+    const txn = transaction();
+    await apply(completedEvent({ txn, userId, occurredAt: at(-30) }));
+    const before = (await getSession(svc, roomId)).updated_at;
+
+    expect((await recompute(userId)).data).toEqual({ plan: "pro", plan_changed: false });
+    expect((await getSession(svc, roomId)).updated_at).toBe(before);
+
+    const now = new Date().toISOString();
+    const { error } = await svc
+      .from("purchases")
+      .update({ status: "refunded", refunded_at: now, revoked_at: now })
+      .eq("provider_transaction_id", txn);
+    expect(error).toBeNull();
+
+    expect((await recompute(userId)).data).toEqual({ plan: "free", plan_changed: true });
+    expect(await accountPlan(svc, userId)).toBe("free");
+    expect(Date.parse((await getSession(svc, roomId)).updated_at)).toBeGreaterThan(
+      Date.parse(before),
+    );
+  });
+
+  // As for apply_paddle_event: the message, not just the code, pins the gate.
+  it("refuses anon and authenticated callers at the function itself", async () => {
+    const signedIn = await authedClient(svc);
+    users.push(signedIn.userId);
+
+    for (const client of [anonClient(), signedIn.client]) {
+      const { error } = await recompute(signedIn.userId, client);
+      expect(error?.code).toBe("42501");
+      expect(error?.message).toMatch(/function recompute_plan/);
+    }
   });
 });
 

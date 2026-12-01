@@ -95,6 +95,25 @@ describe("purchases access", () => {
     expect((await getPurchase(svc, txn))!.status).toBe("pending");
   });
 
+  // 2026-11-30: the adjustments a purchase's refunds are added up from, and the
+  // per-account checkout lease. Both are the webhook's and create-checkout's
+  // working state, written as service_role; no client reads or writes either.
+  // A readable lease would also say who is buying right now.
+  it("closes the adjustment ledger and the checkout lease to every client", async () => {
+    const alice = await account();
+
+    for (const client of [anonClient(), alice.client]) {
+      for (const table of ["purchase_adjustments", "checkout_leases"]) {
+        const read = await client.from(table).select("*").limit(1);
+        expect(read.error?.code).toBe("42501");
+      }
+      const lease = await client
+        .from("checkout_leases")
+        .insert({ user_id: alice.userId, expires_at: new Date().toISOString() });
+      expect(lease.error?.code).toBe("42501");
+    }
+  });
+
   // ON DELETE SET NULL rather than CASCADE: the money moved whether or not the
   // account still exists, and the receipt is what a refund or a tax question is
   // answered from.

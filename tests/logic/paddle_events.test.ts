@@ -106,14 +106,24 @@ describe("parsePaddleEvent", () => {
 // id is deterministic, so verifying twice is a duplicate rather than a second
 // row, and it changes whenever the transaction does.
 describe("syncEventFor", () => {
-  it("wraps an API transaction as a transaction.completed", () => {
+  // Dated by billed_at, when the payment happened — not updated_at, which
+  // moves whenever Paddle touches the transaction, a refund included (review
+  // L2). The event id keeps updated_at, which is what makes a repeat sync a
+  // duplicate and a changed transaction a new event.
+  it("wraps an API transaction as a transaction.completed, dated when it was billed", () => {
     const transaction = loadFixture("transaction.completed").data;
     const event = syncEventFor(transaction);
     expect(event).toEqual({
       event_id: "sync:txn_01jh8tzx9kq2w3e4r5t6y7u8i9:2026-11-24T08:15:45.112233Z",
       event_type: "transaction.completed",
-      occurred_at: "2026-11-24T08:15:45.112233Z",
+      occurred_at: "2026-11-24T08:15:44.296865Z",
       data: transaction,
     });
+  });
+
+  it("falls back to updated_at for a transaction with no billed_at", () => {
+    const transaction = loadFixture("transaction.completed").data;
+    delete (transaction as Record<string, unknown>).billed_at;
+    expect(syncEventFor(transaction).occurred_at).toBe("2026-11-24T08:15:45.112233Z");
   });
 });
